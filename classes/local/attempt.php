@@ -21,6 +21,7 @@ use context_module;
 use core_tag_tag;
 use dml_exception;
 use mod_adaptivequiz\local\attempt\attempt_state;
+use mod_adaptivequiz\local\attempt\lifecycle;
 use moodle_exception;
 use question_bank;
 use question_engine;
@@ -458,8 +459,14 @@ class attempt {
                 ' must exist in order to use this activity');
         }
 
+        if ($this->quba !== null && (int) $this->quba->get_id() === (int) $this->adpqattempt->uniqueid) {
+            // Host #29: the usage this request holds already - loaded by the item administration before
+            // start_attempt() asks again, under the same lock. Loading it again reads what is in memory.
+            return $this->quba;
+        }
+
         if (0 == $this->adpqattempt->uniqueid) {
-            // Init question usage and set default behaviour of usage.
+            // No usage yet: one is created here and saved and bound with the first question (save_usage(), host #27).
             $quba = question_engine::make_questions_usage_by_activity(self::MODULENAME, $context);
             $quba->set_preferred_behaviour(self::ATTEMPTBEHAVIOUR);
 
@@ -542,24 +549,23 @@ class attempt {
             $attempt->timecreated = $time;
             $attempt->timemodified = $time;
 
-            $id = $DB->insert_record(self::TABLE, $attempt);
-
-            $attempt->id = $id;
+            // Host #27 AK02: row and callback of the CAT model in one transaction - a failure leaves neither. The CAT
+            // model learns about the attempt inside it, before the first item. The usage is saved and bound with the
+            // first question (save_usage()), atomically, too.
+            $create = $this->catmodel_function('post_create_attempt_callback');
+            $abort = $this->catmodel_function('post_abort_attempt_callback');
+            lifecycle::initialize(
+                $attempt,
+                $create === null ? null : function (stdClass $row) use ($create): void {
+                    $this->adpqattempt = $row;
+                    request_timing::measure('catmodel_attempt_created', fn() => $create($this->adaptivequiz, $this));
+                },
+                $abort === null ? null : fn(stdClass $row) => $abort($this->adaptivequiz, $row)
+            );
             $this->adpqattempt = $attempt;
             request_timing::stop('attempt_create');
 
             $this->print_debug('get_attempt() - new attempt created: '.$this->vardump($attempt));
-
-            if (!empty($this->adaptivequiz->catmodel)) {
-                // Run the callback for sub-plugins. Potentially must be moved out of this class.
-
-                $catmodelcomponentname = 'adaptivequizcatmodel_' . $this->adaptivequiz->catmodel;
-                $pluginswithfunction = get_plugin_list_with_function('adaptivequizcatmodel', 'post_create_attempt_callback');
-                if (array_key_exists($catmodelcomponentname, $pluginswithfunction)) {
-                    $functionname = $pluginswithfunction[$catmodelcomponentname];
-                    request_timing::measure('catmodel_attempt_created', fn() => $functionname($this->adaptivequiz, $this));
-                }
-            }
         } else {
             $attempt = current($attempt);
             $this->adpqattempt = $attempt;
@@ -601,19 +607,48 @@ class attempt {
     }
 
     /**
+     * The callback of the activity's CAT model, if it has one.
+     *
+     * @param string $callback
+     * @return callable|null
+     */
+    private function catmodel_function(string $callback): ?callable {
+        if (empty($this->adaptivequiz->catmodel)) {
+            return null;
+        }
+        $functions = get_plugin_list_with_function('adaptivequizcatmodel', $callback);
+        return $functions['adaptivequizcatmodel_' . $this->adaptivequiz->catmodel] ?? null;
+    }
+
+    /**
+     * Saves the usage of this attempt under the lifecycle contract (host #27): the attempt must still exist, be in
+     * progress and own the usage - else `attemptlost`, and nothing is written. The first save binds the usage to the
+     * attempt in the same transaction.
+     *
+     * @param question_usage_by_activity $quba
+     */
+    public function save_usage(question_usage_by_activity $quba): void {
+        $instanceid = (int) $this->adaptivequiz->id;
+        if (empty($this->adpqattempt->uniqueid)) {
+            lifecycle::bind($instanceid, (int) $this->adpqattempt->id, $quba);
+            $this->adpqattempt->uniqueid = (int) $quba->get_id();
+        } else {
+            lifecycle::save_usage($instanceid, $quba);
+        }
+        $this->quba = $quba;
+    }
+
+    /**
      * Sets quba id for the attempt.
      *
      * @param int $id
      */
     public function set_quba_id(int $id): void {
-        global $DB;
-
-        if ($this->adpqattempt->uniqueid != 0) {
+        // Host #27: under the lifecycle locks, for an attempt in progress. A usage with questions is never replaced.
+        if (!lifecycle::adopt_usage((int) $this->adaptivequiz->id, (int) $this->adpqattempt->id, $id)) {
             throw new coding_exception('quba id is already set for the attempt');
         }
-
         $this->adpqattempt->uniqueid = $id;
-        $DB->update_record(self::TABLE, $this->adpqattempt);
     }
 
     /**
@@ -690,7 +725,8 @@ class attempt {
         // Start the question attempt.
         request_timing::measure('quba_start', fn() => $this->quba->start_question($this->slot));
         // Save the question usage and question attempt state to the DB.
-        request_timing::measure('quba_save', fn() => question_engine::save_questions_usage_by_activity($this->quba));
+        // Host #27: under the lifecycle contract; the first save binds the usage.
+        request_timing::measure('quba_save', fn() => $this->save_usage($this->quba));
         // Update the attempt unique id.
         $this->set_attempt_uniqueid();
         request_timing::stop('question_usage', ['slots' => count($this->quba->get_slots())]);

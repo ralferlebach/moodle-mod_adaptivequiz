@@ -1,0 +1,197 @@
+<?php
+// This file is part of Moodle - http://moodle.org/
+//
+// Moodle is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Moodle is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+
+namespace mod_adaptivequiz\local;
+
+use advanced_testcase;
+use context_course;
+use context_module;
+use mod_adaptivequiz\cat_session;
+use stdClass;
+
+/**
+ * How the host's share of a request grows with the length of the attempt (mod_adaptivequiz #29).
+ *
+ * One answer and one next item, each as its own request, at 1, 100 and 625 slots, through the built-in algorithm (this
+ * branch carries no test CAT model). Per phase the SQL statements (read, written) and the memory are taken from the
+ * host's spans. The host's SQL must not grow with the slots: the question engine reads a usage with a fixed number of
+ * statements, however many rows they return; a statement per slot would be an N+1. The usage is loaded once per
+ * request. Memory is recorded, not judged (AK05).
+ *
+ * With MOD_ADAPTIVEQUIZ_PROFILE_DIR set, the profile is written there as slot-profile-ALiSe-v-1.2.0-legacy.json.
+ *
+ * @package    mod_adaptivequiz
+ * @copyright  2026 onwards Ralf Erlebach
+ * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
+ * @covers     \mod_adaptivequiz\cat_session
+ * @covers     \mod_adaptivequiz\local\attempt
+ */
+final class slot_scaling_test extends advanced_testcase {
+    /** @var stdClass */
+    private stdClass $course;
+
+    /** @var int */
+    private int $categoryid;
+
+    /** @var int[] Questions of the pool - more than the longest attempt. */
+    private array $questionids = [];
+
+    /**
+     * Resets the timing.
+     */
+    protected function tearDown(): void {
+        request_timing::reset_request();
+        parent::tearDown();
+    }
+
+    /**
+     * The phases of the two requests at a length of the attempt.
+     *
+     * @param int $slots slots before the request: answered ones and the one on the screen
+     * @return array phase => [count, dbreads, dbwrites, peakgrewkb, memdeltakb]
+     */
+    private function profile(int $slots): array {
+        global $DB;
+        $adaptivequiz = $this->getDataGenerator()->get_plugin_generator('mod_adaptivequiz')->create_instance([
+            'course' => $this->course->id, 'questionpool' => [$this->categoryid], 'lowestlevel' => 1, 'highestlevel' => 5,
+            'startinglevel' => 3, 'minimumquestions' => 1000, 'maximumquestions' => 1000, 'standarderror' => 0.001,
+        ]);
+        $adaptivequiz->context = context_module::instance($adaptivequiz->cmid);
+        $user = $this->getDataGenerator()->create_user();
+        $this->setUser($user);
+
+        // The first question, as a first request; then the attempt is grown to the length - outside of any span.
+        $attempt = new attempt($adaptivequiz, $user->id);
+        $attempt->set_level(3);
+        cat_session::run_item_administration(0, $adaptivequiz, $adaptivequiz->context, $attempt);
+        $row = $DB->get_record('adaptivequiz_attempt', ['userid' => $user->id], '*', MUST_EXIST);
+        $quba = \question_engine::load_questions_usage_by_activity((int) $row->uniqueid);
+        $used = array_map(fn($slot) => (int) $quba->get_question($slot)->id, $quba->get_slots());
+        $free = array_values(array_diff($this->questionids, $used));
+        for ($i = 1; $i < $slots; $i++) {
+            $last = max($quba->get_slots());
+            $quba->process_action($last, ['answer' => $i % 2, '-submit' => 1]);
+            $quba->finish_question($last);
+            $quba->start_question($quba->add_question(\question_bank::load_question(array_shift($free))));
+        }
+        \question_engine::save_questions_usage_by_activity($quba);
+        $DB->set_field('adaptivequiz_attempt', 'questionsattempted', $slots - 1, ['id' => $row->id]);
+        $this->assertCount($slots, $DB->get_records('question_attempts', ['questionusageid' => $row->uniqueid]));
+        unset($quba);
+
+        set_config(request_timing::CONFIG, 1, 'adaptivequiz');
+        $phases = [];
+
+        // The answer to the question on the screen, as its own request.
+        request_timing::reset_request();
+        $slot = $slots;
+        cat_session::process_administered_item_result(
+            (int) $row->uniqueid,
+            $adaptivequiz,
+            new attempt($adaptivequiz, $user->id),
+            // As attempt.php processes it.
+            fn(\question_usage_by_activity $quba) => cat_session::process_response(
+                $quba,
+                time(),
+                $quba->prepare_simulated_post_data([$slot => ['answer' => true]])
+            ),
+            $adaptivequiz->context
+        );
+        $phases += $this->phases('answer', request_timing::get_spans());
+
+        // The next item, as its own request.
+        request_timing::reset_request();
+        $next = new attempt($adaptivequiz, $user->id);
+        $next->set_level(3);
+        cat_session::run_item_administration((int) $row->uniqueid, $adaptivequiz, $adaptivequiz->context, $next);
+        $phases += $this->phases('next', request_timing::get_spans());
+        $this->assertCount($slots + 1, $DB->get_records('question_attempts', ['questionusageid' => $row->uniqueid]));
+        return $phases;
+    }
+
+    /**
+     * Sums the spans of a request by name.
+     *
+     * @param string $request
+     * @param array $spans
+     * @return array
+     */
+    private function phases(string $request, array $spans): array {
+        $phases = [];
+        foreach ($spans as $span) {
+            if ($span['ms'] === null || $span['name'] === 'lifecycle_lock') {
+                continue;
+            }
+            $key = $request . ':' . $span['name'];
+            $phases[$key] = $phases[$key] ?? ['count' => 0, 'dbreads' => 0, 'dbwrites' => 0, 'peakgrewkb' => 0, 'memdeltakb' => 0];
+            $phases[$key]['count']++;
+            foreach (['dbreads', 'dbwrites', 'peakgrewkb', 'memdeltakb'] as $field) {
+                $phases[$key][$field] += (int) ($span['meta'][$field] ?? 0);
+            }
+        }
+        return $phases;
+    }
+
+    /**
+     * The host's SQL per phase of the usage is the same at 1, 100 and 625 slots, and the usage is loaded once per
+     * request. The built-in algorithm's own steps (selecting, estimating) are recorded, not judged here.
+     */
+    public function test_the_sql_of_a_request_does_not_grow_with_the_slots(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $generator = $this->getDataGenerator();
+        $questions = $generator->get_plugin_generator('core_question');
+        $this->course = $generator->create_course();
+        $category = $questions->create_question_category(['contextid' => context_course::instance($this->course->id)->id]);
+        $this->categoryid = (int) $category->id;
+        // On every level, so that the algorithm finds a question wherever its estimate goes.
+        for ($i = 0; $i < 650; $i++) {
+            $question = $questions->create_question('truefalse', null, ['category' => $category->id]);
+            $questions->create_question_tag(['questionid' => $question->id, 'tag' => 'adpq_' . (1 + $i % 5)]);
+            $this->questionids[] = (int) $question->id;
+        }
+        // The column lists of the tables written are read once per process; read them before anything is counted.
+        foreach (
+            ['question_usages', 'question_attempts', 'question_attempt_steps', 'question_attempt_step_data',
+                'adaptivequiz_attempt'] as $table
+        ) {
+            $DB->get_columns($table);
+        }
+
+        $profiles = [];
+        foreach ([1, 100, 625] as $slots) {
+            $profiles[$slots] = $this->profile($slots);
+        }
+
+        $dir = getenv('MOD_ADAPTIVEQUIZ_PROFILE_DIR');
+        if ($dir && is_dir($dir)) {
+            file_put_contents("$dir/slot-profile-ALiSe-v-1.2.0-legacy.json", json_encode($profiles, JSON_PRETTY_PRINT));
+        }
+
+        $host = ['answer:quba_load', 'answer:quba_save', 'next:quba_load', 'next:quba_save', 'next:quba_add',
+            'next:quba_start'];
+        $sql = fn(array $phases) => array_map(
+            fn($name) => [$name, $phases[$name]['count'] ?? 0, $phases[$name]['dbreads'] ?? 0, $phases[$name]['dbwrites'] ?? 0],
+            $host
+        );
+        foreach ($profiles as $slots => $phases) {
+            $this->assertSame(1, $phases['answer:quba_load']['count'], "$slots slots: the answer loads the usage once.");
+            $this->assertSame(1, $phases['next:quba_load']['count'], "$slots slots: the next item loads the usage once.");
+        }
+        $this->assertSame($sql($profiles[1]), $sql($profiles[100]), json_encode([$profiles[1], $profiles[100]]));
+        $this->assertSame($sql($profiles[1]), $sql($profiles[625]), json_encode([$profiles[1], $profiles[625]]));
+    }
+}

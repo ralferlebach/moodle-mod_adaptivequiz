@@ -825,8 +825,9 @@ class attempt_test extends advanced_testcase {
     public function test_quba_id_cannot_be_set_if_set_previously(): void {
         $this->resetAfterTest();
 
-        $adaptivequiz = new stdClass();
-        $adaptivequiz->id = 100500;
+        // Host #27: creating an attempt holds its activity's row - a real activity is needed now.
+        $course = $this->getDataGenerator()->create_course();
+        $adaptivequiz = $this->getDataGenerator()->create_module('adaptivequiz', ['course' => $course->id]);
 
         $attempt = new attempt($adaptivequiz, 2);
         $attempt->get_attempt();

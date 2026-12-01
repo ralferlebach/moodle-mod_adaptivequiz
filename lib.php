@@ -360,23 +360,24 @@ function adaptivequiz_delete_instance_data(stdClass $adaptivequiz): void {
     global $DB;
     $id = $adaptivequiz->id;
 
+    // Host #27: no start and no write of a usage runs in the activity while it is deleted (lifecycle contract).
+    \mod_adaptivequiz\local\attempt\lifecycle::claim_activity((int) $id);
+
     // When a custom CAT model was set, wire up its callback for instance deletion (if exists).
     if (!empty($adaptivequiz->catmodel)) {
         adaptivequiz_catmodel_delete_instance_callback($adaptivequiz);
     }
 
-    // Remove the attempts with their question usages (host #27): each row with its own usage, by the rows read. An
-    // attempt started meanwhile is read by the next pass, so none is removed without its usage and none is left.
-    for ($pass = 0; $pass < 3; $pass++) {
-        $attempts = $DB->get_records('adaptivequiz_attempt', ['instance' => $id]);
-        if (!$attempts) {
-            break;
-        }
-        foreach ($attempts as $attempt) {
-            question_engine::delete_questions_usage_by_activity($attempt->uniqueid);
-            // On MySQL and MariaDB a usage without question attempts stays behind (see adaptivequiz_delete_attempt()).
-            $DB->delete_records('question_usages', ['id' => $attempt->uniqueid]);
-        }
+    // Remove the attempts with their question usages (host #27): each row with its own usage, by the rows read. The
+    // activity is held exclusively first (lifecycle contract): starts and writes running have committed and are read
+    // here, new ones wait and then find the activity gone. One read is complete.
+    $attempts = $DB->get_records('adaptivequiz_attempt', ['instance' => $id]);
+    foreach ($attempts as $attempt) {
+        question_engine::delete_questions_usage_by_activity($attempt->uniqueid);
+        // On MySQL and MariaDB a usage without question attempts stays behind (see adaptivequiz_delete_attempt()).
+        $DB->delete_records('question_usages', ['id' => $attempt->uniqueid]);
+    }
+    if ($attempts) {
         $DB->delete_records_list('adaptivequiz_attempt', 'id', array_keys($attempts));
     }
 
@@ -903,16 +904,18 @@ function adaptivequiz_reset_userdata($data) {
     if (!empty($data->reset_adaptivequiz_all)) {
         $adaptivequizes = $DB->get_records('adaptivequiz', array('course' => $data->courseid));
         foreach ($adaptivequizes as $adaptivequiz) {
-            $attempts = $DB->get_records('adaptivequiz_attempt', array('instance' => $adaptivequiz->id));
-            if (!empty($attempts)) {
-                // Per activity one transaction with the CAT model's deletion.
-                $transaction = $DB->start_delegated_transaction();
-                try {
+            // Per activity one transaction with the CAT model's deletion. The activity is held exclusively before its
+            // attempts are read (host #27): writes running have committed, starts and writes wait for the reset.
+            $transaction = $DB->start_delegated_transaction();
+            try {
+                \mod_adaptivequiz\local\attempt\lifecycle::claim_activity((int) $adaptivequiz->id);
+                $attempts = $DB->get_records('adaptivequiz_attempt', array('instance' => $adaptivequiz->id));
+                if ($attempts) {
                     adaptivequiz_reset_attempts($adaptivequiz, $attempts);
-                    $transaction->allow_commit();
-                } catch (Throwable $e) {
-                    $transaction->rollback($e);
                 }
+                $transaction->allow_commit();
+            } catch (Throwable $e) {
+                $transaction->rollback($e);
             }
         }
     }

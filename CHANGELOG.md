@@ -1,5 +1,51 @@
 # Changelog – mod_adaptivequiz (ALiSe)
 
+## 2026120100 – #27 Lebenszyklus atomar und koordiniert, #29 Kosten je Slot (01.12.2026)
+
+Vertrag und Tests: `doc/attempt-lifecycle.md` (neu).
+
+- **#27, Start (AK02):** zwei atomare Schritte.
+  - Zeile und Callback des CAT-Modells entstehen in einer Transaktion (`local\attempt\lifecycle::initialize()`).
+  - Usage und Bindung entstehen mit der ersten Frage in einer Transaktion (`lifecycle::bind()`). Dabei ist die
+    Zeile des Versuchs gesperrt und geprüft.
+  - Ein Fehler in einem Schritt lässt nichts zurück. `uniqueid = 0` vor der ersten Frage bleibt wie bisher;
+    darauf bauen Engine, Adapter und Werkzeuge.
+  - Neuer optionaler Callback `post_abort_attempt_callback` für Zustand des CAT-Modells außerhalb der Datenbank.
+  - `set_quba_id()` läuft unter denselben Sperren (`lifecycle::adopt_usage()`).
+- **#27, Sperren (AK03):** Die Zeile der Aktivität dient als geteilte bzw. exklusive Sperre in der Transaktion.
+  - Geteilt: Start und jedes Schreiben einer Usage (erste Frage, weitere Fragen, Antwort, „neue Frage“).
+  - Exklusiv: Kurs-Reset und Löschen der Aktivität. Beide lesen ihre Versuche erst danach.
+  - Das Löschen eines Versuchs sperrt seine Zeile und löscht sie, wie sie jetzt ist. Eine schon gelöschte Zeile wird
+    nicht noch einmal gelöscht; vorher lief das Löschen über die übergebene Kopie.
+- **#27, Schreiben (AK01, AK05):** Ein Schreiben für einen Versuch, der weg ist, nicht mehr läuft oder dem die Usage
+  nicht gehört, endet mit `attemptlost` (debuginfo `lifecycle:…`). Es schreibt keine Question-Attempts für gelöschte
+  Usages mehr.
+- **#27, Abbruch (AK04):** `lifecycle::abort_initialization()` entfernt nur nachweislich abgebrochene
+  Initialisierungen:
+  - älter als 60 s;
+  - Sperren frei;
+  - keine Frage in der Usage.
+- **#27, Inventur (AK05):** `lifecycle::inventory()` liest nur und repariert nichts.
+- **#27, Diagnose (AK06):** Span `lifecycle_lock` mit Flags.
+- **#29, SQL je Span:** `request_timing` zählt je Span `dbreads` und `dbwrites`.
+- **#29, N+1 behoben:** Das Speichern einer Antwort schrieb jede Frage der Usage neu, also eine Anweisung je Slot (4
+  bei 1, 103 bei 100, 628 bei 625 Slots). Jetzt sind es 4 bei jeder Länge (`cat_session::process_response()` statt
+  `finish_all_questions()`).
+- **#29, Usage nicht mehr doppelt geladen:** beim eingebauten Algorithmus durch `start_attempt()` unter derselben
+  Item-Sperre.
+- **Tests:**
+  - `lifecycle_test`;
+  - `attempt/lifecycle_start_test`;
+  - `slot_scaling_test`;
+  - angepasst: `lifecycle_generation_test` (Löschen in seiner Transaktion), `cat_session_timeline_test` (Sperren im Speichern), `attempt_test` (echte Aktivität).
+  - Fault-Injection vor jedem Schritt; echte Prozesse für Reset während eines Starts und für alle Pfade gleichzeitig
+    über Personen und Aktivitäten.
+- **Offen:**
+  - Adapter #13 (`post_abort_attempt_callback`, Start-/Abbruchvertrag);
+  - Lab #178;
+  - Worker-E2E und Vorher/Nachher-Benchmark (#29 DoD02/DoD03);
+  - andere Fragetypen als `truefalse` in den Slot-Messungen.
+
 ## 2026112800 – #28 Reihenfolge der Sprachstrings (28.11.2026)
 
 - `attemptlost` (aus #27) steht in `lang/en` und `lang/de` an der alphabetisch richtigen Stelle. In der CI ist der Code-Style hier beratend; die übrigen 67 Altbefunde in `lang/en` bleiben unberührt.

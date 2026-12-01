@@ -269,6 +269,13 @@ function adaptivequiz_delete_attempt(stdClass $adaptivequiz, stdClass $attempt):
 
     $transaction = $DB->start_delegated_transaction();
     try {
+        // Host #27: the row as it is now, held for the deletion - a write of its usage running has committed, one
+        // that follows finds it gone. Already gone (a reset, a second click): nothing to delete.
+        $attempt = \mod_adaptivequiz\local\attempt\lifecycle::claim_attempt((int) $adaptivequiz->id, (int) $attempt->id);
+        if ($attempt === null) {
+            $transaction->allow_commit();
+            return;
+        }
         question_engine::delete_questions_usage_by_activity($attempt->uniqueid);
         // On MySQL and MariaDB the question engine deletes a usage together with its question attempts through an
         // inner join - a usage that never received a question stays behind. Removing it here leaves no orphan.

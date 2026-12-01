@@ -291,12 +291,9 @@ class cat_session {
 
             if (!$quba->get_question_state($slot)->is_active()) {
                 request_timing::measure('quba_start', fn() => $quba->start_question($slot));
-                request_timing::measure('quba_save', fn() => question_engine::save_questions_usage_by_activity($quba));
-
-                // If this is the first question, set quba id for the attempt.
-                if (count($quba->get_slots()) == 1) {
-                    $adaptiveattempt->set_quba_id($quba->get_id());
-                }
+                // Host #27: under the lifecycle contract - an attempt reset or deleted meanwhile gets no question
+                // attempt for a usage that is gone. The first question binds the usage (atomically, lifecycle::bind()).
+                request_timing::measure('quba_save', fn() => $adaptiveattempt->save_usage($quba));
             }
             request_timing::stop('question_usage', ['slots' => count($quba->get_slots())]);
 
@@ -373,6 +370,27 @@ class cat_session {
             $stopcode
         ));
         return true;
+    }
+
+    /**
+     * Processes the answer of a request and finishes the questions it left open (mod_adaptivequiz #29).
+     *
+     * question_usage_by_activity::finish_all_questions() marks every question attempt of the usage as modified, also
+     * the finished ones - the save then writes each of them again: one UPDATE per slot of the attempt, 103 statements
+     * at 100 slots, 628 at 625 (an N+1). Finishing only the questions not finished yet changes the same: a second
+     * finish of a finished question attempt is discarded by its behaviour (deferredfeedback).
+     *
+     * @param question_usage_by_activity $quba
+     * @param int $time
+     * @param array|null $postdata the request's answers; null reads them from the request
+     */
+    public static function process_response(question_usage_by_activity $quba, int $time, ?array $postdata = null): void {
+        $quba->process_all_actions($time, $postdata);
+        foreach ($quba->get_slots() as $slot) {
+            if (!$quba->get_question_state($slot)->is_finished()) {
+                $quba->finish_question($slot, $time);
+            }
+        }
     }
 
     /**
@@ -545,7 +563,11 @@ class cat_session {
             // The form was submitted before, and that answer is processed: this POST is its duplicate.
             return false;
         }
-        request_timing::measure('quba_save', fn() => question_engine::save_questions_usage_by_activity($quba));
+        // Host #27: under the lifecycle contract - an attempt reset or deleted meanwhile gets nothing written.
+        request_timing::measure('quba_save', fn() => \mod_adaptivequiz\local\attempt\lifecycle::save_usage(
+            (int) $adaptivequiz->id,
+            $quba
+        ));
 
         // If this is a custom CAT model, update the attempt, call the callback and exit.
         if ($adaptivequiz->catmodel) {

@@ -110,7 +110,8 @@ final class resume_actions {
             $pending = resume_state::pending_slot($attempt);
             $quba = \question_engine::load_questions_usage_by_activity((int) $attempt->uniqueid);
             $quba->finish_question($pending['slot'], time());
-            \question_engine::save_questions_usage_by_activity($quba);
+            // Host #27: under the lifecycle contract.
+            lifecycle::save_usage((int) $adaptivequiz->id, $quba);
             // Counted like an answered question: the CAT model scores it as not solved.
             $DB->update_record('adaptivequiz_attempt', (object) [
                 'id' => $attempt->id,

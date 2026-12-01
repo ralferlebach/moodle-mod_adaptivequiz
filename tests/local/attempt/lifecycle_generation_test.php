@@ -108,13 +108,16 @@ final class lifecycle_generation_test extends advanced_testcase {
      * row, and no row left.
      */
     public function test_deleting_the_activity_removes_each_attempt_with_its_usage(): void {
-        global $CFG;
+        global $CFG, $DB;
         require_once($CFG->dirroot . '/mod/adaptivequiz/lib.php');
         $this->resetAfterTest();
         $adaptivequiz = $this->activity();
         $attempts = [$this->attempt($adaptivequiz), $this->attempt($adaptivequiz)];
 
+        // Inside its transaction, as adaptivequiz_delete_instance() runs it: the activity is held there (host #27).
+        $transaction = $DB->start_delegated_transaction();
         adaptivequiz_delete_instance_data($adaptivequiz);
+        $transaction->allow_commit();
 
         foreach ($attempts as $attempt) {
             $this->assertSame([false, false], $this->exists($attempt));

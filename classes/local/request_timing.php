@@ -146,6 +146,7 @@ final class request_timing {
             'startns' => hrtime(true),
             'startmem' => memory_get_usage(),
             'startpeak' => memory_get_peak_usage(),
+            'startdb' => self::db_counters(),
             'ms' => null,
             'meta' => [],
         ];
@@ -195,12 +196,27 @@ final class request_timing {
         $memory = memory_get_usage();
         $peak = memory_get_peak_usage();
         $span['ms'] = round(($now - $span['startns']) / 1e6, 3);
+        $db = self::db_counters();
         $span['meta'] = [
             'memkb' => intdiv($memory, 1024),
             'memdeltakb' => (int) round(($memory - $span['startmem']) / 1024),
             'peakkb' => intdiv($peak, 1024),
             'peakgrewkb' => (int) round(max(0, $peak - $span['startpeak']) / 1024),
+            // The SQL of the step (mod_adaptivequiz #29): statements read and written, from the connection's counters.
+            'dbreads' => $db[0] - $span['startdb'][0],
+            'dbwrites' => $db[1] - $span['startdb'][1],
         ] + $span['meta'];
+        unset($span['startdb']);
+    }
+
+    /**
+     * The read and write counters of the database connection - counted by Moodle for every statement anyway.
+     *
+     * @return int[] reads, writes
+     */
+    private static function db_counters(): array {
+        global $DB;
+        return isset($DB) ? [(int) $DB->perf_get_reads(), (int) $DB->perf_get_writes()] : [0, 0];
     }
 
     /**
@@ -264,7 +280,7 @@ final class request_timing {
      */
     public static function get_spans(): array {
         return array_map(function (array $span): array {
-            unset($span['startns'], $span['startmem'], $span['startpeak']);
+            unset($span['startns'], $span['startmem'], $span['startpeak'], $span['startdb']);
             return $span;
         }, self::$spans);
     }
