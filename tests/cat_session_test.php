@@ -645,7 +645,10 @@ final class cat_session_test extends advanced_testcase {
             $this->assertIsInt($spans[$name]['meta']['memkb'], $name);
             $this->assertIsInt($spans[$name]['meta']['peakkb'], $name);
         }
-        $this->assertSame(['quba_add', 'quba_start', 'quba_save', 'quba_load'], $children);
+        // Host #29: the usage is not loaded again after its first save - it is bound with the attempt (host #27), and
+        // the request goes on with the usage it holds. Before, binding it read the whole usage back (quba_load).
+        $this->assertSame(['quba_add', 'quba_start', 'quba_save'], $children);
+        $this->assertArrayNotHasKey('quba_load', $spans, 'The usage of a new attempt is not loaded from the database.');
         $this->assertSame(1, $spans['question_usage']['meta']['slots']);
         $this->assertIsInt($spans['load_question']['meta']['dbreads']);
         $this->assertTrue($spans['attempt_create_lock_wait']['meta']['acquired']);
@@ -671,7 +674,9 @@ final class cat_session_test extends advanced_testcase {
         );
 
         $this->assertSame(
-            ['answer_lock_wait', 'quba_load', 'quba_process', 'quba_save', 'catmodel_item_result'],
+            // The save holds the activity and the attempt (host #27): two lifecycle locks inside it.
+            ['answer_lock_wait', 'quba_load', 'quba_process', 'quba_save', 'lifecycle_lock', 'lifecycle_lock',
+                'catmodel_item_result'],
             array_column(request_timing::get_spans(), 'name')
         );
     }

@@ -275,7 +275,12 @@ function adaptivequiz_delete_attempt(stdClass $adaptivequiz, stdClass $attempt):
 
     $transaction = $DB->start_delegated_transaction();
     try {
-        adaptivequiz_delete_attempt_data($adaptivequiz, $attempt);
+        // Host #27: the row as it is now, held for the deletion - a write of its usage running has committed, one
+        // that follows finds it gone. Already gone (a reset, a second click): nothing to delete.
+        $current = \mod_adaptivequiz\local\attempt\lifecycle::claim_attempt((int) $adaptivequiz->id, (int) $attempt->id);
+        if ($current !== null) {
+            adaptivequiz_delete_attempt_data($adaptivequiz, $current);
+        }
         $transaction->allow_commit();
     } catch (Throwable $e) {
         $transaction->rollback($e);

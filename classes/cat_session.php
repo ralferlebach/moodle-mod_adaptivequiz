@@ -22,6 +22,7 @@ use core\lock\lock_config;
 use core_tag_tag;
 use mod_adaptivequiz\local\attempt;
 use mod_adaptivequiz\local\attempt\attempt_state;
+use mod_adaptivequiz\local\attempt\lifecycle;
 use mod_adaptivequiz\local\attempt\stop_reason;
 use mod_adaptivequiz\local\catalgo;
 use mod_adaptivequiz\local\fetchquestion;
@@ -119,17 +120,8 @@ final class cat_session {
             return null;
         }
 
-        // A CAT model sets up its own record for the attempt and starts its clock. It has to learn
-        // about a new attempt before the first item is administered - afterwards its estimate would
-        // already be expected to exist.
-        if ($attempt->was_just_created()) {
-            request_timing::measure('catmodel_attempt_created', fn() => catmodel_resolver::callback(
-                $adaptivequiz->catmodel ?? null,
-                'post_create_attempt_callback',
-                $adaptivequiz,
-                $attempt
-            ));
-        }
+        // A CAT model learns about a new attempt in the transaction that creates it (host #27 AK02, see
+        // attempt::get_attempt()) - before the first item is administered, and never for an attempt rolled back.
 
         $quba = $attempt->get_quba();
         $slots = $quba->get_slots();
@@ -222,17 +214,36 @@ final class cat_session {
 
         if (!$quba->get_question_state($slot)->is_active()) {
             request_timing::measure('quba_start', fn() => $quba->start_question($slot));
-            request_timing::measure('quba_save', fn() => question_engine::save_questions_usage_by_activity($quba));
-
-            if (count($quba->get_slots()) == 1) {
-                $attempt->set_quba_id($quba->get_id());
-            }
+            // Host #27: under the lifecycle contract - an attempt reset or deleted meanwhile gets no question
+            // attempt for a usage that is gone. The first question binds the usage (atomically, lifecycle::bind()).
+            request_timing::measure('quba_save', fn() => $attempt->save_usage($quba));
         }
         request_timing::stop('question_usage', ['slots' => count($quba->get_slots())]);
 
         $attempt->set_question_slot_number($slot);
 
         return $evaluation;
+    }
+
+    /**
+     * Processes the answer of a request and finishes the questions it left open (mod_adaptivequiz #29).
+     *
+     * question_usage_by_activity::finish_all_questions() marks every question attempt of the usage as modified, also
+     * the finished ones - the save then writes each of them again: one UPDATE per slot of the attempt, 103 statements
+     * at 100 slots, 628 at 625 (an N+1). Finishing only the questions not finished yet changes the same: a second
+     * finish of a finished question attempt is discarded by its behaviour (deferredfeedback).
+     *
+     * @param question_usage_by_activity $quba
+     * @param int $time
+     * @param array|null $postdata the request's answers; null reads them from the request
+     */
+    public static function process_response(question_usage_by_activity $quba, int $time, ?array $postdata = null): void {
+        $quba->process_all_actions($time, $postdata);
+        foreach ($quba->get_slots() as $slot) {
+            if (!$quba->get_question_state($slot)->is_finished()) {
+                $quba->finish_question($slot, $time);
+            }
+        }
     }
 
     /**
@@ -390,7 +401,8 @@ final class cat_session {
             $result->processed = false;
             return $result;
         }
-        request_timing::measure('quba_save', fn() => question_engine::save_questions_usage_by_activity($quba));
+        // Host #27: under the lifecycle contract - an attempt reset or deleted meanwhile gets nothing written.
+        request_timing::measure('quba_save', fn() => lifecycle::save_usage((int) $adaptivequiz->id, $quba));
 
         if (!empty($adaptivequiz->catmodel)) {
             // The CAT model keeps its own estimate; the host only records that a question was answered.

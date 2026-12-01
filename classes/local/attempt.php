@@ -27,6 +27,8 @@ namespace mod_adaptivequiz\local;
 use coding_exception;
 use dml_exception;
 use mod_adaptivequiz\local\attempt\attempt_state;
+use mod_adaptivequiz\local\attempt\lifecycle;
+use mod_adaptivequiz\local\catmodel\catmodel_resolver;
 use moodle_exception;
 use question_bank;
 use question_engine;
@@ -483,7 +485,7 @@ class attempt {
         }
 
         if (0 == $this->adpqattempt->uniqueid) {
-            // Init question usage and set default behaviour of usage.
+            // No usage yet: one is created here and saved and bound with the first question (save_usage(), host #27).
             $quba = question_engine::make_questions_usage_by_activity(self::MODULENAME, $this->adaptivequiz->context);
             $quba->set_preferred_behaviour(self::ATTEMPTBEHAVIOUR);
 
@@ -565,9 +567,28 @@ class attempt {
             $attempt->timecreated = $time;
             $attempt->timemodified = $time;
 
-            $id = $DB->insert_record(self::TABLE, $attempt);
-
-            $attempt->id = $id;
+            // Host #27 AK02: row and CAT model in one transaction - a failure leaves neither. The usage is saved and
+            // bound with the first question (save_usage()), atomically, too.
+            $catmodel = $this->adaptivequiz->catmodel ?? null;
+            lifecycle::initialize(
+                $attempt,
+                function (stdClass $row) use ($catmodel): void {
+                    $this->adpqattempt = $row;
+                    // A CAT model sets up its own record for the attempt and starts its clock - before the first item.
+                    request_timing::measure('catmodel_attempt_created', fn() => catmodel_resolver::callback(
+                        $catmodel,
+                        'post_create_attempt_callback',
+                        $this->adaptivequiz,
+                        $this
+                    ));
+                },
+                fn(stdClass $row) => catmodel_resolver::callback(
+                    $catmodel,
+                    'post_abort_attempt_callback',
+                    $this->adaptivequiz,
+                    $row
+                )
+            );
             $this->adpqattempt = $attempt;
 
             $this->justcreated = true;
@@ -740,7 +761,8 @@ class attempt {
         // Start the question attempt.
         request_timing::measure('quba_start', fn() => $this->quba->start_question($this->slot));
         // Save the question usage and question attempt state to the DB.
-        request_timing::measure('quba_save', fn() => question_engine::save_questions_usage_by_activity($this->quba));
+        // Host #27: under the lifecycle contract; the first save binds the usage.
+        request_timing::measure('quba_save', fn() => $this->save_usage($this->quba));
         // Update the attempt unique id.
         $this->set_attempt_uniqueid();
         request_timing::stop('question_usage', ['slots' => count($this->quba->get_slots())]);
@@ -776,14 +798,33 @@ class attempt {
      * @param int $qubaid Id of the question usage.
      */
     public function set_quba_id(int $qubaid): void {
-        if (!empty($this->adpqattempt->uniqueid)) {
+        // Host #27: under the lifecycle locks, for an attempt in progress. A usage with questions is never replaced.
+        if (!lifecycle::adopt_usage((int) $this->adaptivequiz->id, (int) $this->adpqattempt->id, $qubaid)) {
             throw new coding_exception('The question usage of this attempt is already set.');
         }
+        $this->adpqattempt->uniqueid = $qubaid;
 
         request_timing::start('quba_load');
         $this->quba = question_engine::load_questions_usage_by_activity($qubaid);
         request_timing::stop('quba_load', ['slots' => count($this->quba->get_slots())]);
-        $this->set_attempt_uniqueid();
+    }
+
+    /**
+     * Saves the usage of this attempt under the lifecycle contract (host #27): the attempt must still exist, be in
+     * progress and own the usage - else `attemptlost`, and nothing is written. The first save binds the usage to the
+     * attempt in the same transaction.
+     *
+     * @param question_usage_by_activity $quba
+     */
+    public function save_usage(question_usage_by_activity $quba): void {
+        $instanceid = (int) $this->adaptivequiz->id;
+        if (empty($this->adpqattempt->uniqueid)) {
+            lifecycle::bind($instanceid, (int) $this->adpqattempt->id, $quba);
+            $this->adpqattempt->uniqueid = (int) $quba->get_id();
+        } else {
+            lifecycle::save_usage($instanceid, $quba);
+        }
+        $this->quba = $quba;
     }
 
     /**

@@ -144,11 +144,8 @@ $message = '';
 // If uniqueid is not empty, process the responses.
 if (!empty($uniqueid) && confirm_sesskey()) {
     try {
-        $qubahelper = function (question_usage_by_activity $quba): void {
-            $time = time();
-            $quba->process_all_actions($time);
-            $quba->finish_all_questions($time);
-        };
+        // Only what this answer left open is finished (mod_adaptivequiz #29): see cat_session::process_response().
+        $qubahelper = fn(question_usage_by_activity $quba) => cat_session::process_response($quba, time());
 
         // With the context an answer that ends the attempt completes it under the item lock (audit 18.10.).
         $itemresult = request_timing::measure('process_response', fn() => cat_session::process_administered_item_result(

@@ -64,6 +64,20 @@ des Spans), `peakkb` (Peak des Requests bis dahin), `peakgrewkb` (Zuwachs des Pe
 Spans). Der Peak wird **nie** zurückgesetzt (`memory_reset_peak_usage()` würde jeden anderen Messer
 des Requests verfälschen); `peakgrewkb > 0` zeigt, welcher Span den Peak getrieben hat.
 
+### SQL je Span (#29, 01.12.2026)
+
+Jeder geschlossene Span trägt zusätzlich `dbreads` und `dbwrites`: die Anweisungen, die die Verbindung während des
+Spans gelesen und geschrieben hat (`$DB->perf_get_reads()`/`perf_get_writes()`, die Moodle ohnehin zählt). Ein
+verschachtelter Span zählt in seinem Eltern-Span mit. `tests/local/catmodel/slot_scaling_test.php` (v3) und
+`tests/local/slot_scaling_test.php` (Legacy) messen damit eine Antwort und eine nächste Frage bei 1, 100 und 625 Slots;
+mit `MOD_ADAPTIVEQUIZ_PROFILE_DIR` schreiben sie das Profil als JSON.
+
+Befund dabei: `finish_all_questions()` markiert jede Frage der Usage als geändert, das Speichern schrieb daher jede neu
+– eine Anweisung je Slot (4 bei 1, 103 bei 100, 628 bei 625 Slots). `cat_session::process_response()` beendet nur die
+offenen Fragen; das Speichern einer Antwort braucht jetzt 4 Anweisungen bei jeder Länge. Das Laden der Usage bleibt bei
+3 lesenden Anweisungen; was mit der Länge wächst, sind deren Zeilen und der Speicher des Question-Engines
+(`peakgrewkb` von `quba_load`), nicht die Zahl der Anweisungen.
+
 ### Fatale Fehler
 
 Beim ersten `start()` registriert sich `on_shutdown()` beim `core_shutdown_manager` – vor allem, was
@@ -91,9 +105,10 @@ aufgenommen.
 | `administer_item` | `attempt.php` | |
 | `lock_wait` | Item-Lock in `cat_session` | `acquired` |
 | `attempt_create_lock_wait` | `attempt::get_attempt()`, nur wenn kein offener Versuch existiert | `acquired` |
-| `attempt_create` | Insert des Versuchs | |
+| `attempt_create` | Erste Initialisierung: Versuch, Callback, Usage, Bindung in einer Transaktion (#27) | `usage` |
 | `catmodel_attempt_created` | Callback „Versuch angelegt“ | |
-| `quba_load` | `attempt::initialize_quba()` (vorhandene Usage), v3 auch `set_quba_id()` | `slots` |
+| `quba_load` | `attempt::initialize_quba()` (vorhandene Usage, die der Request noch nicht hält) | `slots` |
+| `lifecycle_lock` | Lebenszyklus-Sperre einer Zeile (#27) | `activity` (sonst Versuch), `exclusive`, `locked`, `found` |
 | `select_item` | Auswahl; jede weitere Nachfrage eigener Span | `retry` = n |
 | `load_question` | `question_bank::load_question()` | `dbreads` |
 | `question_usage` mit Kindern `quba_add`, `quba_start`, `quba_save` | CAT-Modell- und eingebauter Pfad | `slots` |

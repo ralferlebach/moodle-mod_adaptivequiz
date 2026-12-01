@@ -1,1 +1,12 @@
 This file describes API changes for CAT model plugins.
+
+=== 01.12.2026 (mod_adaptivequiz #27) ===
+
+* post_create_attempt_callback($adaptivequiz, $attempt) now runs inside the transaction that inserts the attempt.
+  Throwing rolls both back. Write only to the database there, or keep anything else in a state that a missing attempt
+  id makes harmless.
+* New, optional: post_abort_attempt_callback(stdClass $adaptivequiz, stdClass $attemptrow). The host calls it after
+  such a rollback, with the row as it was before. Use it to drop state kept outside the database (caches, sessions).
+* The question usage is saved and bound with the first question, in one transaction; before it, uniqueid = 0 as
+  before. uniqueid = 0 is no proof of an aborted start - use
+  \mod_adaptivequiz\local\attempt\lifecycle::abort_initialization().

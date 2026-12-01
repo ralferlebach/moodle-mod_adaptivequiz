@@ -169,6 +169,20 @@ function adaptivequizcatmodel_testcatmodel_post_create_attempt_callback(
 ): void {
     $GLOBALS['adaptivequizcatmodel_testcatmodel_created'] =
         ($GLOBALS['adaptivequizcatmodel_testcatmodel_created'] ?? 0) + 1;
+    // A test can act here - as the CAT model failing, or as another request while the attempt is created (host #27).
+    if (!empty($GLOBALS['adaptivequizcatmodel_testcatmodel_oncreate'])) {
+        ($GLOBALS['adaptivequizcatmodel_testcatmodel_oncreate'])($attempt);
+    }
+}
+
+/**
+ * Records that the host rolled back the creation of an attempt (host #27).
+ *
+ * @param stdClass $adaptivequiz The activity instance record.
+ * @param stdClass $attempt The attempt row as it was before the rollback.
+ */
+function adaptivequizcatmodel_testcatmodel_post_abort_attempt_callback(stdClass $adaptivequiz, stdClass $attempt): void {
+    $GLOBALS['adaptivequizcatmodel_testcatmodel_aborted'][] = (int) $attempt->id;
 }
 
 /**

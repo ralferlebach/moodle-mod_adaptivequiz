@@ -40,6 +40,61 @@
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 trait mod_adaptivequiz_concurrent_processes {
+    /** @var string Directory of the barriers of the test (barriers()). */
+    private string $barrierdir = '';
+
+    /**
+     * The directory of the barriers of this test, made before the first fork so that every process sees it.
+     *
+     * Barriers order two processes where a test needs a certain interleaving (host #27): a process signals a name,
+     * another one waits for it. Never a sleep for an order.
+     *
+     * @return string
+     */
+    protected function barriers(): string {
+        if ($this->barrierdir === '') {
+            $this->barrierdir = make_request_directory();
+        }
+        return $this->barrierdir;
+    }
+
+    /**
+     * Signals a barrier.
+     *
+     * @param string $name
+     */
+    protected function signal(string $name): void {
+        file_put_contents($this->barriers() . '/' . $name, '1');
+    }
+
+    /**
+     * Waits for a barrier - at most a bound against a hanging test, not a timing of the test.
+     *
+     * @param string $name
+     * @param int $seconds
+     * @return bool whether it was signalled
+     */
+    protected function wait_for(string $name, int $seconds = 20): bool {
+        $deadline = microtime(true) + $seconds;
+        while (!is_file($this->barriers() . '/' . $name)) {
+            if (microtime(true) > $deadline) {
+                return false;
+            }
+            usleep(2000);
+        }
+        return true;
+    }
+
+    /**
+     * Whether a barrier has been signalled, without waiting.
+     *
+     * @param string $name
+     * @return bool
+     */
+    protected function signalled(string $name): bool {
+        return is_file($this->barriers() . '/' . $name);
+    }
+
     /**
      * Skips the test where processes cannot be forked.
      */
