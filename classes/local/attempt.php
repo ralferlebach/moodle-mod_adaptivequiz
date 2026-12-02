@@ -459,7 +459,8 @@ class attempt {
                 ' must exist in order to use this activity');
         }
 
-        if ($this->quba !== null && (int) $this->quba->get_id() === (int) $this->adpqattempt->uniqueid) {
+        $held = $this->quba === null ? null : (lifecycle::is_saved($this->quba) ? (int) $this->quba->get_id() : 0);
+        if ($held !== null && $held === (int) $this->adpqattempt->uniqueid) {
             // Host #29: the usage this request holds already - loaded by the item administration before
             // start_attempt() asks again, under the same lock. Loading it again reads what is in memory.
             return $this->quba;
@@ -629,13 +630,44 @@ class attempt {
      */
     public function save_usage(question_usage_by_activity $quba): void {
         $instanceid = (int) $this->adaptivequiz->id;
-        if (empty($this->adpqattempt->uniqueid)) {
-            lifecycle::bind($instanceid, (int) $this->adpqattempt->id, $quba);
-            $this->adpqattempt->uniqueid = (int) $quba->get_id();
-        } else {
-            lifecycle::save_usage($instanceid, $quba);
+        try {
+            if (empty($this->adpqattempt->uniqueid)) {
+                lifecycle::bind($instanceid, (int) $this->adpqattempt->id, $quba);
+                $this->adpqattempt->uniqueid = (int) $quba->get_id();
+            } else {
+                lifecycle::save_usage($instanceid, $quba);
+            }
+        } catch (\Throwable $e) {
+            if (lifecycle::is_lost($e)) {
+                $this->compensate_removed_attempt();
+            }
+            throw $e;
         }
         $this->quba = $quba;
+    }
+
+    /**
+     * The attempt was removed while this request chose its next item (host #27, re-audit 01.12.2026 evening: the gap
+     * between the selection and the binding): what the CAT model wrote for it meanwhile - after the removal had taken
+     * the CAT model's data, as the deletion of an activity does for a start that had no person yet - is removed with
+     * the same callback as a deletion. Only for an attempt whose row is gone; a completed one keeps its data.
+     */
+    private function compensate_removed_attempt(): void {
+        global $DB;
+        $id = (int) ($this->adpqattempt->id ?? 0);
+        if ($id <= 0 || $DB->record_exists(self::TABLE, ['id' => $id])) {
+            return;
+        }
+        try {
+            $delete = $this->catmodel_function('post_delete_attempt_callback');
+            if ($delete !== null) {
+                $delete($this->adaptivequiz, $this->adpqattempt);
+            }
+        } catch (\Throwable $ignored) {
+            // The request ends with attemptlost anyway; what is left is reported by the inventory.
+            $message = 'adaptivequiz: removing the CAT data of a removed attempt failed: ' . $ignored->getMessage();
+            debugging($message, DEBUG_DEVELOPER);
+        }
     }
 
     /**
@@ -644,9 +676,14 @@ class attempt {
      * @param int $id
      */
     public function set_quba_id(int $id): void {
-        // Host #27: under the lifecycle locks, for an attempt in progress. A usage with questions is never replaced.
-        if (!lifecycle::adopt_usage((int) $this->adaptivequiz->id, (int) $this->adpqattempt->id, $id)) {
+        // Host #27: under the lifecycle locks, for an attempt in progress, with a usage of this activity that no other
+        // attempt holds. A usage with questions is never replaced (lifecycle::adopt_usage()).
+        $verdict = lifecycle::adopt_usage((int) $this->adaptivequiz->id, (int) $this->adpqattempt->id, $id);
+        if ($verdict === 'occupied') {
             throw new coding_exception('quba id is already set for the attempt');
+        }
+        if ($verdict !== 'adopted') {
+            throw new coding_exception('The question usage cannot be bound to this attempt: ' . $verdict);
         }
         $this->adpqattempt->uniqueid = $id;
     }
@@ -723,12 +760,14 @@ class attempt {
         // Add the question to the usage question_usable_by_activity object.
         $this->slot = request_timing::measure('quba_add', fn() => $this->quba->add_question($question));
         // Start the question attempt.
+        lifecycle::checkpoint('item:selected');
         request_timing::measure('quba_start', fn() => $this->quba->start_question($this->slot));
         // Save the question usage and question attempt state to the DB.
         // Host #27: under the lifecycle contract; the first save binds the usage.
         request_timing::measure('quba_save', fn() => $this->save_usage($this->quba));
-        // Update the attempt unique id.
-        $this->set_attempt_uniqueid();
+        // The binding is written by save_usage() in its transaction (host #27). The whole row is not written again here:
+        // that wrote back what this request had read at its start, outside of any lock - counters another phase had
+        // updated meanwhile included.
         request_timing::stop('question_usage', ['slots' => count($this->quba->get_slots())]);
 
         // Set class level property to the difficulty level of the question returned from fetchquestion class.
@@ -737,18 +776,6 @@ class attempt {
                 'Question_usage_by_activity saved.');
 
         return true;
-    }
-
-    /**
-     * This function updates the current attempt with the question_usage_by_activity id.
-     */
-    protected function set_attempt_uniqueid(): void {
-        global $DB;
-
-        $this->adpqattempt->uniqueid = $this->quba->get_id();
-        $DB->update_record(self::TABLE, $this->adpqattempt);
-
-        $this->print_debug('set_attempt_uniqueid() - attempt uniqueid set: '.$this->adpqattempt->uniqueid);
     }
 
     /**

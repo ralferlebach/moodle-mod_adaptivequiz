@@ -174,6 +174,11 @@ function adaptivequiz_allowed_attempt($maxattempts = 0, $attempts = 0) {
 function adaptivequiz_uniqueid_part_of_attempt($uniqueid, $instance, $userid) {
     global $DB;
 
+    // Host #27 (preflight 02.12.2026): an attempt whose first usage is not bound yet holds 0. No usage has that id,
+    // so 0 (or a request without one) is never part of an attempt - else it matched the person's own starting attempt.
+    if ((int) $uniqueid <= 0) {
+        return false;
+    }
     $param = array('uniqueid' => $uniqueid, 'instance' => $instance, 'userid' => $userid);
     return $DB->record_exists('adaptivequiz_attempt', $param);
 }
@@ -263,38 +268,55 @@ function adaptivequiz_update_attempt_data($uniqueid, $instance, $userid, $level,
  * @package mod_adaptivequiz
  * @param stdClass $adaptivequiz The activity instance record.
  * @param stdClass $attempt The attempt to delete.
+ * @param bool $personlocked the caller holds the person's locks already (lifecycle::lock_person())
+ * @throws moodle_exception attemptbusy when a request of the person does not end within the lock timeout
  */
-function adaptivequiz_delete_attempt(stdClass $adaptivequiz, stdClass $attempt): void {
+function adaptivequiz_delete_attempt(stdClass $adaptivequiz, stdClass $attempt, bool $personlocked = false): void {
     global $DB;
 
-    $transaction = $DB->start_delegated_transaction();
+    // Host #27: the person's requests first (lifecycle contract, point 1) - a phase running for this attempt (an
+    // answer with the CAT model's callback, a completion) ends before, none starts during the deletion.
+    $locks = [];
+    if (!$personlocked) {
+        $locks = \mod_adaptivequiz\local\attempt\lifecycle::lock_person((int) $adaptivequiz->id, (int) $attempt->userid);
+        if ($locks === null) {
+            throw new moodle_exception('attemptbusy', 'adaptivequiz', '', null, 'lifecycle:busy:' . (int) $attempt->id);
+        }
+    }
     try {
-        // Host #27: the row as it is now, held for the deletion - a write of its usage running has committed, one
-        // that follows finds it gone. Already gone (a reset, a second click): nothing to delete.
-        $attempt = \mod_adaptivequiz\local\attempt\lifecycle::claim_attempt((int) $adaptivequiz->id, (int) $attempt->id);
-        if ($attempt === null) {
-            $transaction->allow_commit();
-            return;
-        }
-        question_engine::delete_questions_usage_by_activity($attempt->uniqueid);
-        // On MySQL and MariaDB the question engine deletes a usage together with its question attempts through an
-        // inner join - a usage that never received a question stays behind. Removing it here leaves no orphan.
-        $DB->delete_records('question_usages', ['id' => $attempt->uniqueid]);
-        $DB->delete_records('adaptivequiz_attempt', ['id' => $attempt->id]);
-
-        // Allow sub-plugins to run their code when relevant.
-        if (!empty($adaptivequiz->catmodel)) {
-            $component = 'adaptivequizcatmodel_' . $adaptivequiz->catmodel;
-            $functions = get_plugin_list_with_function('adaptivequizcatmodel', 'post_delete_attempt_callback');
-            if (array_key_exists($component, $functions)) {
-                $functions[$component]($adaptivequiz, $attempt);
+        $transaction = $DB->start_delegated_transaction();
+        try {
+            // The row as it is now, held for the deletion. Already gone (a reset, a second click): nothing to delete.
+            $attempt = \mod_adaptivequiz\local\attempt\lifecycle::claim_attempt(
+                (int) $adaptivequiz->id,
+                (int) $attempt->id
+            );
+            if ($attempt === null) {
+                $transaction->allow_commit();
+                return;
             }
-        }
+            question_engine::delete_questions_usage_by_activity($attempt->uniqueid);
+            // On MySQL and MariaDB the question engine deletes a usage together with its question attempts through
+            // an inner join - a usage that never received a question stays behind. Removing it here leaves no orphan.
+            $DB->delete_records('question_usages', ['id' => $attempt->uniqueid]);
+            $DB->delete_records('adaptivequiz_attempt', ['id' => $attempt->id]);
 
-        adaptivequiz_update_grades($adaptivequiz, $attempt->userid);
-        $transaction->allow_commit();
-    } catch (Throwable $e) {
-        $transaction->rollback($e);
+            // Allow sub-plugins to run their code when relevant.
+            if (!empty($adaptivequiz->catmodel)) {
+                $component = 'adaptivequizcatmodel_' . $adaptivequiz->catmodel;
+                $functions = get_plugin_list_with_function('adaptivequizcatmodel', 'post_delete_attempt_callback');
+                if (array_key_exists($component, $functions)) {
+                    $functions[$component]($adaptivequiz, $attempt);
+                }
+            }
+
+            adaptivequiz_update_grades($adaptivequiz, $attempt->userid);
+            $transaction->allow_commit();
+        } catch (Throwable $e) {
+            $transaction->rollback($e);
+        }
+    } finally {
+        \mod_adaptivequiz\local\attempt\lifecycle::release($locks);
     }
 }
 

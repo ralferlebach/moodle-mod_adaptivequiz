@@ -290,6 +290,7 @@ class cat_session {
             $slot = request_timing::measure('quba_add', fn() => $quba->add_question($question));
 
             if (!$quba->get_question_state($slot)->is_active()) {
+                \mod_adaptivequiz\local\attempt\lifecycle::checkpoint('item:selected');
                 request_timing::measure('quba_start', fn() => $quba->start_question($slot));
                 // Host #27: under the lifecycle contract - an attempt reset or deleted meanwhile gets no question
                 // attempt for a usage that is gone. The first question binds the usage (atomically, lifecycle::bind()).
@@ -502,6 +503,12 @@ class cat_session {
         global $USER;
 
         if (!adaptivequiz_uniqueid_part_of_attempt($uniqueid, $adaptivequiz->id, $USER->id)) {
+            global $DB;
+            // Host #27: no attempt holds the usage any more - reset or deleted meanwhile. The person is told so; a
+            // usage of another attempt stays a usage that is not part of the attempt.
+            if (!$DB->record_exists('adaptivequiz_attempt', ['uniqueid' => $uniqueid])) {
+                throw new moodle_exception('attemptlost', 'adaptivequiz', '', null, 'lifecycle:usage:' . (int) $uniqueid);
+            }
             throw new moodle_exception('uniquenotpartofattempt', 'adaptivequiz');
         }
 
@@ -568,6 +575,9 @@ class cat_session {
             (int) $adaptivequiz->id,
             $quba
         ));
+        // Saved: the CAT model or the algorithm and the counters follow under the same item lock - a reset or a deletion
+        // waits for them (lifecycle contract, point 1).
+        \mod_adaptivequiz\local\attempt\lifecycle::checkpoint('answer:saved');
 
         // If this is a custom CAT model, update the attempt, call the callback and exit.
         if ($adaptivequiz->catmodel) {

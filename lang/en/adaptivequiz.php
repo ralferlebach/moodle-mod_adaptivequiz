@@ -27,6 +27,7 @@ defined('MOODLE_INTERNAL') || die();
 
 $string['abilityestimated'] = 'Estimated ability';
 $string['abilityestimated_help'] = 'The estimated ability of a test-taker aligns with the question difficulty at which the test-taker has a 50% probability of answering the question correctly. To identify the performance level, match the ability value with the questions level range (see the range after the \'/\' symbol).';
+$string['attemptbusy'] = 'This attempt is being worked on right now. Please try again in a moment.';
 $string['attemptcreatelocktimeout'] = 'Your attempt is just being started in another window or tab. Please wait a moment and try again.';
 $string['attemptexpiredended'] = 'The time for your previous attempt had run out, so it was ended. You can start a new attempt.';
 $string['attemptfeedbackdefaulttext'] = 'You\'ve finished the attempt, thank you for taking the quiz!';
@@ -99,6 +100,7 @@ $string['privacy:metadata:core_grades'] = 'The adaptive quiz stores the grade of
 $string['privacy:metadata:core_question'] = 'The answers given during an attempt are stored by the question subsystem.';
 $string['privacy:metadata:preference:answersdistributionchart'] = 'The chart settings a user chose for the answers distribution report.';
 $string['privacy:metadata:preference:usersattemptsreport'] = 'The filter and paging settings a user chose for the users attempts report.';
+$string['resetattemptsbusy'] = 'Attempts kept because a request of their participant was running: {$a}. Run the reset again to remove them.';
 $string['restartattemptbtn'] = 'Start a new attempt';
 $string['restartattemptconfirm'] = 'Your attempt in progress will be ended and counted as it is. Start a new attempt?';
 $string['restartnotallowed'] = 'No further attempt is allowed, so the attempt in progress can only be continued.';

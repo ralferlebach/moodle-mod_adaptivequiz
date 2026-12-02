@@ -30,6 +30,7 @@ global $CFG;
 require_once($CFG->dirroot . '/mod/adaptivequiz/locallib.php');
 require_once($CFG->dirroot . '/mod/adaptivequiz/lib.php');
 require_once($CFG->dirroot . '/mod/adaptivequiz/tests/fixtures/concurrent_processes.php');
+require_once($CFG->dirroot . '/mod/adaptivequiz/tests/fixtures/attempt_creation_lock_test_factory.php');
 
 /**
  * The lifecycle of an attempt through the item administration (host #27): atomic start, writes that find their
@@ -52,6 +53,7 @@ final class lifecycle_start_test extends advanced_testcase {
      * Resets the hooks.
      */
     protected function tearDown(): void {
+        unset($GLOBALS['lifecyclehandshake']);
         request_timing::reset_request();
         lifecycle::simulate_fault(null);
         parent::tearDown();
@@ -180,7 +182,7 @@ final class lifecycle_start_test extends advanced_testcase {
         $this->assertFalse($locks[0]['meta']['exclusive']);
         $this->assertTrue($locks[0]['meta']['locked']);
         $this->assertTrue($locks[0]['meta']['found']);
-        $this->assertSame(0, array_sum(array_column(lifecycle::inventory(), 'count')));
+        $this->assertSame(0, lifecycle::problems(lifecycle::inventory()));
     }
 
     /**
@@ -220,7 +222,7 @@ final class lifecycle_start_test extends advanced_testcase {
 
         $this->assertSame(['rows' => 0, 'usages' => 0, 'questionattempts' => 0, 'steps' => 0], $this->held($user->id));
         $this->assertTrue($this->creation_lock_free($adaptivequiz, $user->id));
-        $this->assertSame(0, array_sum(array_column(lifecycle::inventory(), 'count')));
+        $this->assertSame(0, lifecycle::problems(lifecycle::inventory()));
 
         lifecycle::simulate_fault(null);
         $this->first_request($adaptivequiz, $user);
@@ -264,13 +266,14 @@ final class lifecycle_start_test extends advanced_testcase {
         $row = $DB->get_record('adaptivequiz_attempt', ['userid' => $user->id], '*', MUST_EXIST);
         $this->assertGreaterThan(0, (int) $row->uniqueid);
         $this->assertSame(1, $DB->count_records('question_attempts', ['questionusageid' => $row->uniqueid]));
-        $this->assertSame(0, array_sum(array_column(lifecycle::inventory(), 'count')));
+        $this->assertSame(0, lifecycle::problems(lifecycle::inventory()));
     }
 
     /**
      * A fault in a write of an answer leaves the usage as it was before the answer (DoD02).
      *
      * @testWith ["lock"]
+     *           ["found"]
      *           ["write"]
      *           ["commit"]
      * @param string $step
@@ -348,7 +351,7 @@ final class lifecycle_start_test extends advanced_testcase {
         $row = $DB->get_record('adaptivequiz_attempt', ['id' => $id], '*', MUST_EXIST);
         $this->assertSame((int) $attempt->get_quba()->get_id(), (int) $row->uniqueid);
         $this->assertSame(1, $DB->count_records('question_attempts', ['questionusageid' => $row->uniqueid]));
-        $this->assertSame(0, array_sum(array_column(lifecycle::inventory(), 'count')));
+        $this->assertSame(0, lifecycle::problems(lifecycle::inventory()));
     }
 
     /**
@@ -375,17 +378,16 @@ final class lifecycle_start_test extends advanced_testcase {
                         // In the middle of the start: the reset comes now.
                         $this->signal('starting');
                         $this->wait_for('resetting');
-                        // Time for the reset to reach its lock: without the lifecycle locks it would read now, before
-                        // this start commits. With them the outcome does not depend on this pause - it only lets a
-                        // missing lock show (tooth tests).
-                        usleep(500000);
+                        // Handshake: on until the reset waits for a lock this start holds (observed; see
+                        // hold_until_waited()). Without the lifecycle locks it would read before this start commits.
+                        $GLOBALS['lifecyclehandshake'] = $this->hold_until_waited();
                     }
                 });
                 try {
                     $this->first_request($adaptivequiz, $user);
-                    return ['first' => $first, 'outcome' => 'started'];
+                    return ['first' => $first, 'outcome' => 'started', 'handshake' => $GLOBALS['lifecyclehandshake']];
                 } catch (\moodle_exception $e) {
-                    return ['first' => $first, 'outcome' => $e->errorcode];
+                    return ['first' => $first, 'outcome' => $e->errorcode, 'handshake' => $GLOBALS['lifecyclehandshake']];
                 }
             }
             $this->wait_for('starting');
@@ -398,6 +400,7 @@ final class lifecycle_start_test extends advanced_testcase {
         $this->assertArrayHasKey('ok', $answers[0], json_encode($answers));
         $this->assertArrayHasKey('ok', $answers[1], json_encode($answers));
         $this->assertContains($answers[0]['ok']['outcome'], ['started', 'attemptlost'], json_encode($answers));
+        $this->assertNotSame('notseen', $answers[0]['ok']['handshake'], 'The reset did not wait for the start.');
         // The attempt the reset read is gone whole: the reset waited for the start and took its attempt.
         $this->assertFalse($DB->record_exists('adaptivequiz_attempt', ['id' => $answers[0]['ok']['first']]));
         // In this line start_attempt() looks for the attempt once more: when
@@ -410,7 +413,7 @@ final class lifecycle_start_test extends advanced_testcase {
             $this->assertSame(1, $DB->count_records('question_attempts', ['questionusageid' => $row->uniqueid]));
         }
         $this->assertSame(count($rows), $DB->count_records('question_usages', ['component' => 'mod_adaptivequiz']));
-        $this->assertSame(0, array_sum(array_column(lifecycle::inventory(), 'count')), json_encode(lifecycle::inventory()));
+        $this->assertSame(0, lifecycle::problems(lifecycle::inventory()), json_encode(lifecycle::inventory()));
     }
 
     /**
@@ -432,17 +435,15 @@ final class lifecycle_start_test extends advanced_testcase {
                     if ($name === 'init:callback') {
                         $this->signal('starting');
                         $this->wait_for('deleting');
-                        // Time for the other process to reach its lock: without the lifecycle locks it would read now, before
-                        // this start commits. With them the outcome does not depend on this pause - it only lets a missing
-                        // lock show (tooth tests).
-                        usleep(500000);
+                        // Handshake: on until the deletion waits for a lock this start holds (observed).
+                        $GLOBALS['lifecyclehandshake'] = $this->hold_until_waited();
                     }
                 });
                 try {
                     $this->first_request($adaptivequiz, $user);
-                    return 'started';
+                    return ['started', $GLOBALS['lifecyclehandshake']];
                 } catch (\moodle_exception $e) {
-                    return $e->errorcode;
+                    return [$e->errorcode, $GLOBALS['lifecyclehandshake']];
                 }
             }
             $this->wait_for('starting');
@@ -451,10 +452,156 @@ final class lifecycle_start_test extends advanced_testcase {
         });
 
         $this->assertArrayHasKey('ok', $answers[0], json_encode($answers));
+        $this->assertNotSame('notseen', $answers[0]['ok'][1], 'The deletion did not wait for the start.');
         $this->assertSame(['ok' => true], $answers[1], json_encode($answers));
         $this->assertFalse($DB->record_exists('adaptivequiz', ['id' => $adaptivequiz->id]));
         $this->assertSame(0, $DB->count_records('adaptivequiz_attempt', ['instance' => $adaptivequiz->id]));
         $this->assertSame(['rows' => 0, 'usages' => 0, 'questionattempts' => 0, 'steps' => 0], $this->held($user->id));
+    }
+
+    /**
+     * The phases of a reset and of a deletion that come while an answer is processed.
+     *
+     * @return array
+     */
+    public static function removals(): array {
+        return ['course reset' => ['reset'], 'deleting the attempt' => ['delete']];
+    }
+
+    /**
+     * A reset or a deletion that comes between saving an answer and the algorithm's estimate and the host's counters
+     * waits until the phase of the answer has ended, and then removes the attempt whole (host #27, generation boundary;
+     * real processes, handshake over the barriers). RED before 01.12.2026 evening: reset and deletion took only database
+     * row locks; the answer's counters met a removed row.
+     *
+     * @dataProvider removals
+     * @param string $removal
+     */
+    public function test_a_removal_waits_for_the_phase_of_an_answer(string $removal): void {
+        global $DB;
+        $this->require_concurrent_processes();
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $adaptivequiz = $this->activity();
+        $user = $this->getDataGenerator()->create_user();
+        $attempt = $this->first_request($adaptivequiz, $user);
+        $row = $DB->get_record('adaptivequiz_attempt', ['userid' => $user->id], '*', MUST_EXIST);
+        $this->barriers();
+
+        $answers = $this->at_the_same_time(2, function (int $process) use ($adaptivequiz, $user, $attempt, $row, $removal) {
+            if ($process === 0) {
+                $this->setUser($user);
+                $handshake = null;
+                lifecycle::simulate_fault(function (string $name) use (&$handshake): void {
+                    if ($name === 'answer:saved') {
+                        $this->signal('saved');
+                        $handshake = $this->hold_until_person_waits();
+                    }
+                });
+                try {
+                    $this->answer($adaptivequiz, $attempt);
+                    return ['outcome' => 'answered', 'handshake' => $handshake];
+                } catch (\moodle_exception $e) {
+                    return ['outcome' => $e->errorcode, 'handshake' => $handshake];
+                }
+            }
+            $this->wait_for('saved');
+            $this->announce_person_locks();
+            if ($removal === 'reset') {
+                adaptivequiz_reset_userdata((object) ['courseid' => $adaptivequiz->course, 'reset_adaptivequiz_all' => 1]);
+            } else {
+                adaptivequiz_delete_attempt($adaptivequiz, $row);
+            }
+            return 'removed';
+        });
+
+        $this->assertArrayHasKey('ok', $answers[0], json_encode($answers));
+        $this->assertSame(['ok' => 'removed'], $answers[1], json_encode($answers));
+        $this->assertSame('answered', $answers[0]['ok']['outcome'], 'The answer\'s phase ran into the removal.');
+        $this->assertSame('seen', $answers[0]['ok']['handshake'], 'The removal did not wait for the answer.');
+        $this->assertSame(['rows' => 0, 'usages' => 0, 'questionattempts' => 0, 'steps' => 0], $this->held($user->id));
+        $this->assertSame(0, lifecycle::problems(lifecycle::inventory()));
+    }
+
+    /**
+     * Administering an item does not write the attempt row back as the request read it (host #27): a counter another
+     * phase changed meanwhile stays. RED before: set_attempt_uniqueid() wrote the whole row after saving the usage.
+     */
+    public function test_administering_an_item_keeps_counters_written_meanwhile(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $adaptivequiz = $this->activity();
+        $user = $this->getDataGenerator()->create_user();
+        lifecycle::simulate_fault(function (string $name) use ($DB, $user): void {
+            if ($name === 'item:selected') {
+                // Another phase writes the counters now - after this request read the row.
+                $DB->set_field('adaptivequiz_attempt', 'difficultysum', 7.25, ['userid' => $user->id]);
+            }
+        });
+
+        $this->first_request($adaptivequiz, $user);
+
+        $this->assertEqualsWithDelta(7.25, (float) $DB->get_field(
+            'adaptivequiz_attempt',
+            'difficultysum',
+            ['userid' => $user->id]
+        ), 1e-9);
+    }
+
+    /**
+     * The page checks its attempt and slot and renders the question under the person's item lock (host #27): busy
+     * while another request of the person runs, an error for a slot the stored usage does not hold, no form for a
+     * completed attempt.
+     */
+    public function test_the_question_is_rendered_under_the_lock(): void {
+        global $CFG, $DB;
+        $this->resetAfterTest();
+        $adaptivequiz = $this->activity();
+        $user = $this->getDataGenerator()->create_user();
+        $attempt = $this->first_request($adaptivequiz, $user);
+        $usageid = (int) $attempt->get_quba()->get_id();
+        $CFG->lock_factory = '\\' . \mod_adaptivequiz\local\attempt_creation_lock_test_factory::class;
+        $lockname = 'adaptivequiz_itemadministration_' . $adaptivequiz->id . '_' . $user->id;
+        $factory = \core\lock\lock_config::get_lock_factory('mod_adaptivequiz');
+        $render = function () use ($factory, $lockname): string {
+            // Under the lock: nobody else can take it now.
+            $this->assertFalse($factory->get_lock($lockname, 0));
+            return '<form/>';
+        };
+
+        [$row, $form] = page_binding::verify_and_render($adaptivequiz, (int) $user->id, $usageid, 1, 1, $render);
+        $this->assertSame('<form/>', $form);
+
+        try {
+            page_binding::verify_and_render($adaptivequiz, (int) $user->id, $usageid, 1, 2, $render);
+            $this->fail('A slot the stored usage does not hold was rendered.');
+        } catch (\moodle_exception $e) {
+            $this->assertSame('lifecycle:slot:' . $usageid . ':2', $e->debuginfo);
+        }
+
+        $held = $factory->get_lock($lockname, 0);
+        $timeout = cat_session::$locktimeout;
+        cat_session::$locktimeout = 0;
+        try {
+            page_binding::verify_and_render($adaptivequiz, (int) $user->id, $usageid, 1, 1, $render);
+            $this->fail('A question was rendered while another request of the person held the lock.');
+        } catch (\moodle_exception $e) {
+            $this->assertSame('attemptbusy', $e->errorcode);
+        } finally {
+            $held->release();
+            cat_session::$locktimeout = $timeout;
+        }
+
+        $DB->set_field('adaptivequiz_attempt', 'attemptstate', attempt_state::COMPLETED, ['id' => $row->id]);
+        [$row, $form] = page_binding::verify_and_render(
+            $adaptivequiz,
+            (int) $user->id,
+            $usageid,
+            1,
+            1,
+            fn() => $this->fail('A completed attempt got a form.')
+        );
+        $this->assertNull($form);
     }
 
     /**
@@ -489,6 +636,16 @@ final class lifecycle_start_test extends advanced_testcase {
             try {
                 if ($process <= 2) {
                     $attempt = $this->first_request($reset, $users[$process]);
+                    $inprogress = [
+                        'instance' => $reset->id,
+                        'userid' => $users[$process]->id,
+                        'attemptstate' => 'inprogress',
+                    ];
+                    if (!$GLOBALS['DB']->record_exists('adaptivequiz_attempt', $inprogress)) {
+                        // The reset came before the first question: administer_next_item() found the attempt gone and
+                        // bound nothing - the page shows no question to answer (attempt.php, evaluation null).
+                        return 'removedbeforequestion';
+                    }
                     $this->answer($reset, $attempt);
                     return 'answered';
                 }
@@ -505,12 +662,16 @@ final class lifecycle_start_test extends advanced_testcase {
 
         foreach ($answers as $process => $answer) {
             $this->assertArrayHasKey('ok', $answer, "Process $process: " . json_encode($answers));
-            $this->assertContains($answer['ok'], ['answered', 'reset', 'deleted', 'attemptlost'], json_encode($answers));
+            $this->assertContains(
+                $answer['ok'],
+                ['answered', 'reset', 'deleted', 'attemptlost', 'removedbeforequestion'],
+                json_encode($answers)
+            );
         }
         $this->assertSame($before, $fingerprint(), 'The attempt of another person in another activity is unchanged.');
         $this->assertFalse($DB->record_exists('adaptivequiz_attempt', ['id' => $deletedrow->id]));
         $this->assertFalse($DB->record_exists('question_usages', ['id' => $deletedrow->uniqueid]));
-        $this->assertSame(0, array_sum(array_column(lifecycle::inventory(), 'count')), json_encode(lifecycle::inventory()));
+        $this->assertSame(0, lifecycle::problems(lifecycle::inventory()), json_encode(lifecycle::inventory()));
         foreach ($DB->get_records('adaptivequiz_attempt', ['instance' => $reset->id]) as $row) {
             $this->assertGreaterThan(0, (int) $row->uniqueid);
         }

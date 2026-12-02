@@ -61,4 +61,61 @@ final class page_binding {
         }
         return $attempt;
     }
+
+    /**
+     * Checks the attempt of the page and renders its question under the person's item lock (host #27).
+     *
+     * The check of verify(), and also that the slot on the page is one of the usage as stored - a usage that changed
+     * after it was loaded is not rendered. A reset or a deletion takes the same lock and waits until the form exists.
+     *
+     * @param stdClass $adaptivequiz
+     * @param int $userid
+     * @param int $usageid
+     * @param int $cmid
+     * @param int $slot the slot the page shows
+     * @param callable $render fn(stdClass $attemptrow): string
+     * @return array [the attempt row, the rendered form or null when the attempt is not in progress]
+     * @throws moodle_exception attemptlost, attemptbusy
+     */
+    public static function verify_and_render(
+        stdClass $adaptivequiz,
+        int $userid,
+        int $usageid,
+        int $cmid,
+        int $slot,
+        callable $render
+    ): array {
+        global $DB;
+        $lock = \core\lock\lock_config::get_lock_factory('mod_adaptivequiz')->get_lock(
+            'adaptivequiz_itemadministration_' . $adaptivequiz->id . '_' . $userid,
+            \mod_adaptivequiz\cat_session::$locktimeout
+        );
+        if (!$lock) {
+            throw new moodle_exception(
+                'attemptbusy',
+                'adaptivequiz',
+                (new moodle_url('/mod/adaptivequiz/view.php', ['id' => $cmid]))->out(false),
+                null,
+                'lifecycle:busy:usage:' . $usageid
+            );
+        }
+        try {
+            $attempt = self::verify($adaptivequiz, $userid, $usageid, $cmid);
+            if ($attempt->attemptstate !== attempt_state::IN_PROGRESS) {
+                return [$attempt, null];
+            }
+            if (!$DB->record_exists('question_attempts', ['questionusageid' => $usageid, 'slot' => $slot])) {
+                throw new moodle_exception(
+                    'attemptlost',
+                    'adaptivequiz',
+                    (new moodle_url('/mod/adaptivequiz/view.php', ['id' => $cmid]))->out(false),
+                    null,
+                    'lifecycle:slot:' . $usageid . ':' . $slot
+                );
+            }
+            return [$attempt, $render($attempt)];
+        } finally {
+            $lock->release();
+        }
+    }
 }

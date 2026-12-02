@@ -1,5 +1,51 @@
 # Changelog – mod_adaptivequiz (ALiSe)
 
+## 2026120200 – #27 Lebenszyklus: Restbefunde des Re-Audits vom 01.12.2026 abends (02.12.2026)
+
+Vertrag: `doc/attempt-lifecycle.md` (überarbeitet). Datenbank: neues Feld `adaptivequiz_attempt.initfailed`.
+
+- **Personen zuerst:** Kurs-Reset, Löschen eines Versuchs, Abbruch und Löschen der Aktivität nehmen die Moodle-Sperren
+  jeder betroffenen Person (Item, dann Erstellung), aufsteigend nach Personen-ID, vor jeder Datenbank-Sperre. Damit
+  läuft keine Phase einer Antwort mit dem Callback des CAT-Modells mehr, während der Versuch entfernt wird
+  (Generationenlücke Antwort → Callback). Beschäftigt über die Wartezeit hinaus: nichts entfernt, `attemptbusy` bzw.
+  beim Reset ein Statuseintrag mit der Zahl (`resetattemptsbusy`).
+- **Reset in zwei Phasen:** Generation unter exklusiver Aktivität lesen; dann je Person jeden Versuch sperren und so
+  löschen, wie er jetzt ist (mit der Usage, die er jetzt hält).
+- **Identität:** `bind()` und `write()` nehmen nur eine Usage dieser Aktivität; eine gespeicherte Usage eines anderen
+  Versuchs wird nie gebunden. `write()` prüft den Versuch nach dem Sperren erneut (Schritt `write:found`).
+- **`set_quba_id()` / `adopt_usage()`:** Gründe `missing`, `foreign`, `bound`, `occupied`; eine ersetzte leere eigene
+  Usage wird gelöscht.
+- **Kein Rückschreiben der ganzen Zeile:** `set_attempt_uniqueid()` entfällt; Zähler, die eine andere Phase geschrieben
+  hat, bleiben.
+- **Frische:** Die Frage wird unter der Item-Sperre geprüft und gerendert
+  (`page_binding::verify_and_render()`, Slot geprüft).
+- **Abbruch:** positives Kriterium `initfailed` (technisch gescheiterte erste Bindung, mindestens 60 s her), dazu
+  Besitzer und Generation des geprüften Versuchs: `abort_initialization($adaptivequiz, $attemptid, $userid,
+  $timecreated)`.
+- **Inventur:** Klassen valid/failed/orphan/foreign; Meldungen der CAT-Modelle (`lifecycle_inventory_callback`) unter
+  `catmodel`; `lifecycle::problems()` zählt alles außer valid.
+- **CAT-Modell-API** (`catmodel/upgrade.txt`): `post_abort_attempt_callback`, `lifecycle_inventory_callback`.
+- **Tests:** neue Fälle in `lifecycle_test` und `lifecycle_start_test`; Prozess-Tests mit Handshake statt Pause
+  (Zeilensperren über `pg_locks`/`INNODB_LOCK_WAITS`, Personensperren über Barrieren).
+- **CI:** `.github/ci-required-tests.txt` mit Mindestzahlen ausgeführter Fälle (`>=N`), geprüft von `ci_evidence.py`.
+- **Kompensation eines entfernten Versuchs:** Scheitert `bind()`/`write()`, weil der Versuch inzwischen entfernt wurde
+  (`attemptlost`), und ist seine Zeile weg, ruft der Host `post_delete_attempt_callback` des CAT-Modells
+  (`attempt::compensate_removed_attempt()`). Befund aus dem Prozess-Test mit echtem Adapter: Beim Löschen der
+  Aktivität während eines Starts blieben CAT-Versuch und Arbeitsstand der Engine zurück.
+- **Antwort für einen entfernten Versuch:** `cat_session` meldet `attemptlost` (debuginfo `lifecycle:usage:<id>`),
+  `attempt.php` zeigt die Meldung mit Rücksprung zur Aktivität. Vorher kam `errorprocessingresponses`
+  (`uniquenotpartofattempt`). Befund aus dem Browser-E2E.
+- **#29:** `tests/local/process_response_test.php`: Golden `finish_all_questions()` gegen `process_response()` für
+  truefalse, multichoice, shortanswer, numerical und match, im Speicher und neu geladen; Kosten bei 1/100/625/2500
+  Slots (Schreibzugriffe konstant 4, `finish_all_questions()` 4/103/628/2503). STACK ist hier nicht installiert.
+- **Partner:** CATquiz-Adapter 2026120201/2026120200 (Adapter #13) nutzt die neuen Callbacks.
+- **Usage-ID 0 (Befund Preflight 5.1/MariaDB):** `adaptivequiz_uniqueid_part_of_attempt()` nimmt 0 nie als Usage eines
+  Versuchs. Ein Versuch, der startet, hält 0, bis seine erste Usage gebunden ist; eine Antwort mit 0 passte sonst auf
+  diesen Versuch derselben Person. Im Prozess-Test gilt ein Reset vor der ersten Frage als eigener Ausgang
+  (`removedbeforequestion`).
+- **Tests, MariaDB 11.4:** Die Testhilfe erkennt Lock-Wartende zusätzlich über `SHOW ENGINE INNODB STATUS`. MariaDB 11.4
+  führt ein sperrendes Lesen, das im Zustand `Statistics` wartet, nicht in `INNODB_LOCK_WAITS`.
+
 ## 2026120100 – #27 Lebenszyklus atomar und koordiniert, #29 Kosten je Slot (01.12.2026)
 
 Vertrag und Tests: `doc/attempt-lifecycle.md` (neu).

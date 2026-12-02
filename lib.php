@@ -360,8 +360,27 @@ function adaptivequiz_delete_instance_data(stdClass $adaptivequiz): void {
     global $DB;
     $id = $adaptivequiz->id;
 
-    // Host #27: no start and no write of a usage runs in the activity while it is deleted (lifecycle contract).
-    \mod_adaptivequiz\local\attempt\lifecycle::claim_activity((int) $id);
+    // Host #27: the requests of everyone with an attempt end first (lifecycle contract, point 1) - no CAT write, no
+    // counter and no grade runs for an attempt while it is removed. Then the activity is held exclusively: no start and
+    // no write of a usage runs in it while it is deleted; those of people who started after this read wait and then
+    // find the activity gone. Busy beyond the lock timeout: nothing is deleted, the deletion can run again.
+    $lifecycle = \mod_adaptivequiz\local\attempt\lifecycle::class;
+    $people = array_map('intval', $DB->get_fieldset_select('adaptivequiz_attempt', 'DISTINCT userid', 'instance = ?', [$id]));
+    sort($people);
+    $locks = [];
+    try {
+        foreach ($people as $userid) {
+            $personlocks = $lifecycle::lock_person((int) $id, $userid);
+            if ($personlocks === null) {
+                throw new moodle_exception('attemptbusy', 'adaptivequiz', '', null, 'lifecycle:busy:activity:' . (int) $id);
+            }
+            $locks = array_merge($locks, $personlocks);
+        }
+        $lifecycle::claim_activity((int) $id);
+    } finally {
+        // The exclusive hold on the activity lasts until the deletion commits; the person's locks are not needed after.
+        $lifecycle::release($locks);
+    }
 
     // When a custom CAT model was set, wire up its callback for instance deletion (if exists).
     if (!empty($adaptivequiz->catmodel)) {
@@ -903,20 +922,9 @@ function adaptivequiz_reset_userdata($data) {
     // Delete our attempts.
     if (!empty($data->reset_adaptivequiz_all)) {
         $adaptivequizes = $DB->get_records('adaptivequiz', array('course' => $data->courseid));
+        $busy = 0;
         foreach ($adaptivequizes as $adaptivequiz) {
-            // Per activity one transaction with the CAT model's deletion. The activity is held exclusively before its
-            // attempts are read (host #27): writes running have committed, starts and writes wait for the reset.
-            $transaction = $DB->start_delegated_transaction();
-            try {
-                \mod_adaptivequiz\local\attempt\lifecycle::claim_activity((int) $adaptivequiz->id);
-                $attempts = $DB->get_records('adaptivequiz_attempt', array('instance' => $adaptivequiz->id));
-                if ($attempts) {
-                    adaptivequiz_reset_attempts($adaptivequiz, $attempts);
-                }
-                $transaction->allow_commit();
-            } catch (Throwable $e) {
-                $transaction->rollback($e);
-            }
+            $busy += adaptivequiz_reset_activity_attempts($adaptivequiz);
         }
     }
     $status[] = array(
@@ -924,6 +932,13 @@ function adaptivequiz_reset_userdata($data) {
         'item' => get_string('all_attempts_deleted', 'adaptivequiz'),
         'error' => false,
     );
+    if (!empty($busy)) {
+        $status[] = [
+            'component' => $componentstr,
+            'item' => get_string('resetattemptsbusy', 'adaptivequiz', $busy),
+            'error' => true,
+        ];
+    }
 
     // Delete our grades.
     if (!empty($data->reset_gradebook_grades)) {
@@ -936,6 +951,69 @@ function adaptivequiz_reset_userdata($data) {
     }
 
     return $status;
+}
+
+/**
+ * Resets the attempts of one activity (host #27): the generation is read first, then removed person by person.
+ *
+ * 1. The activity is held exclusively while its attempts are read: starts and writes running commit first and are
+ *    read. That set is the generation of the reset; an attempt started after it is not touched.
+ * 2. Per person of that generation: the person's locks (lifecycle contract, point 1), then in one transaction the
+ *    rows as they are now, each held; removed with usage and CAT data. A phase running for one of them - an answer
+ *    with the CAT model's callback, a completion - ends before; none starts while it is removed.
+ * A person whose requests do not end within the lock timeout keeps the attempts; they are counted and the reset
+ * reports them, to be run again.
+ *
+ * @param stdClass $adaptivequiz
+ * @return int the attempts kept because their person was busy
+ */
+function adaptivequiz_reset_activity_attempts(stdClass $adaptivequiz): int {
+    global $DB;
+    $lifecycle = \mod_adaptivequiz\local\attempt\lifecycle::class;
+
+    $transaction = $DB->start_delegated_transaction();
+    try {
+        $lifecycle::claim_activity((int) $adaptivequiz->id);
+        $generation = $DB->get_records('adaptivequiz_attempt', ['instance' => $adaptivequiz->id], 'userid, id', 'id, userid');
+        $transaction->allow_commit();
+    } catch (Throwable $e) {
+        $transaction->rollback($e);
+    }
+
+    $byperson = [];
+    foreach ($generation as $attempt) {
+        $byperson[(int) $attempt->userid][] = (int) $attempt->id;
+    }
+    ksort($byperson);
+    $busy = 0;
+    foreach ($byperson as $userid => $ids) {
+        $locks = $lifecycle::lock_person((int) $adaptivequiz->id, $userid);
+        if ($locks === null) {
+            $busy += count($ids);
+            continue;
+        }
+        try {
+            $transaction = $DB->start_delegated_transaction();
+            try {
+                $current = [];
+                foreach ($ids as $id) {
+                    $row = $lifecycle::claim_attempt((int) $adaptivequiz->id, $id);
+                    if ($row !== null) {
+                        $current[$row->id] = $row;
+                    }
+                }
+                if ($current) {
+                    adaptivequiz_reset_attempts($adaptivequiz, $current);
+                }
+                $transaction->allow_commit();
+            } catch (Throwable $e) {
+                $transaction->rollback($e);
+            }
+        } finally {
+            $lifecycle::release($locks);
+        }
+    }
+    return $busy;
 }
 
 /**

@@ -295,5 +295,17 @@ function xmldb_adaptivequiz_upgrade($oldversion) {
         upgrade_mod_savepoint(true, 2026111700, 'adaptivequiz');
     }
 
+    if ($oldversion < 2026120200) {
+        // Host #27 AK04: the positive criterion of an aborted start. Set when binding the first question usage failed
+        // for a technical reason, cleared when a later request binds it. Existing attempts: 0 - none of them counts
+        // as aborted, none is removed by abort_initialization().
+        $table = new xmldb_table('adaptivequiz_attempt');
+        $field = new xmldb_field('initfailed', XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0', 'stopnoticeack');
+        if (!$dbman->field_exists($table, $field)) {
+            $dbman->add_field($table, $field);
+        }
+        upgrade_mod_savepoint(true, 2026120200, 'adaptivequiz');
+    }
+
     return true;
 }

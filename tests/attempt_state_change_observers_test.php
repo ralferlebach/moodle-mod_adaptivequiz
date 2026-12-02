@@ -84,6 +84,7 @@ class attempt_state_change_observers_test extends advanced_testcase {
         $attemptrecordsnapshot->stopnoticeack = null;
         $attemptrecordsnapshot->timecreated = 1658524979;
         $attemptrecordsnapshot->timemodified = 1658525029;
+        $attemptrecordsnapshot->initfailed = 0;
 
         $cm = get_coursemodule_from_instance('adaptivequiz', $adaptivequiz->id, $adaptivequiz->course);
         $context = context_module::instance($cm->id);

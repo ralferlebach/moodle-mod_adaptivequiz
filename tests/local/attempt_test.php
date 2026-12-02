@@ -138,6 +138,8 @@ class attempt_test extends advanced_testcase {
         // Why the attempt ended is recorded at its end (issue #20); a started attempt has none.
         $expected->stopcode = null;
         $expected->stopnoticeack = null;
+        // No failed binding of a first usage (host #27).
+        $expected->initfailed = '0';
 
         $this->assertEquals($expected, $data);
     }
@@ -831,10 +833,15 @@ class attempt_test extends advanced_testcase {
 
         $attempt = new attempt($adaptivequiz, 2);
         $attempt->get_attempt();
-        $attempt->set_quba_id(100500);
+        // A usage of this activity (host #27: set_quba_id() binds no missing or foreign usage).
+        $context = \context_module::instance($adaptivequiz->cmid);
+        $quba = \question_engine::make_questions_usage_by_activity('mod_adaptivequiz', $context);
+        $quba->set_preferred_behaviour('deferredfeedback');
+        \question_engine::save_questions_usage_by_activity($quba);
+        $attempt->set_quba_id((int) $quba->get_id());
 
         self::expectExceptionMessage('quba id is already set for the attempt');
-        $attempt->set_quba_id(100501);
+        $attempt->set_quba_id((int) $quba->get_id());
     }
 
     public function test_non_meaningful_string_cannot_be_set_as_status(): void {
