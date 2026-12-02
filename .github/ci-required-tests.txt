@@ -1,5 +1,6 @@
 # Tests the issues of mod_adaptivequiz name (re-audit 19.11.2026, CI matrix P0). Each must run, pass and not be
-# skipped in every PHPUnit cell; .github/scripts/ci_evidence.py checks it against the JUnit log.
+# skipped in every PHPUnit cell; .github/scripts/ci_evidence.py checks it against the JUnit log. `>=N` after the
+# name: at least N test cases of it must have run (01.12.2026 evening) - a class that lost tests does not pass.
 custom_completion_test               # #23 (sort order with completionpassgrade)
 grading_settings_test                # #25
 link_functions_test                  # #25
@@ -18,3 +19,8 @@ question_pluginfile_test             # #16, #168
 cat_session_test                     # #17 lock wait
 lifecycle_generation_test            # #27 reset and deletion by the attempts read
 page_binding_test                    # #27 AK01 no question form for a lost attempt
+lifecycle_test                >=18   # #27 abort (positive criterion, owner/generation), adopt_usage, inventory, busy (01.12. evening)
+lifecycle_catmodel_test       >=22   # #27 faults per step, answer phase vs. reset/deletion, freshness, render under lock, races
+slot_scaling_test             >=1    # #29 SQL per phase at 1/100/625 slots, usage loaded once per request
+request_timing_sql_test       >=1    # #29 SQL counted per span
+process_response_test         >=10   # #29 golden finish_all vs process_response, five question types, cost to 2500 slots (02.12.)

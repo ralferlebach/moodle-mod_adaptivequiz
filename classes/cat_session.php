@@ -123,7 +123,8 @@ final class cat_session {
         // A CAT model learns about a new attempt in the transaction that creates it (host #27 AK02, see
         // attempt::get_attempt()) - before the first item is administered, and never for an attempt rolled back.
 
-        $quba = $attempt->get_quba();
+        // The usage as it is now, under the lock: one loaded before may be stale (host #27/#29, freshness).
+        $quba = $attempt->refresh_quba();
         $slots = $quba->get_slots();
 
         $administration = self::item_administration_factory_for($adaptivequiz)
@@ -213,6 +214,7 @@ final class cat_session {
         $slot = request_timing::measure('quba_add', fn() => $quba->add_question($question));
 
         if (!$quba->get_question_state($slot)->is_active()) {
+            lifecycle::checkpoint('item:selected');
             request_timing::measure('quba_start', fn() => $quba->start_question($slot));
             // Host #27: under the lifecycle contract - an attempt reset or deleted meanwhile gets no question
             // attempt for a usage that is gone. The first question binds the usage (atomically, lifecycle::bind()).
@@ -339,6 +341,12 @@ final class cat_session {
         global $USER;
 
         if (!adaptivequiz_uniqueid_part_of_attempt($uniqueid, (int) $adaptivequiz->id, (int) $USER->id)) {
+            global $DB;
+            // Host #27: no attempt holds the usage any more - reset or deleted meanwhile. The person is told so; a
+            // usage of another attempt stays a usage that is not part of the attempt.
+            if (!$DB->record_exists('adaptivequiz_attempt', ['uniqueid' => $uniqueid])) {
+                throw new moodle_exception('attemptlost', 'adaptivequiz', '', null, 'lifecycle:usage:' . (int) $uniqueid);
+            }
             throw new moodle_exception('uniquenotpartofattempt', 'adaptivequiz');
         }
 
@@ -403,6 +411,9 @@ final class cat_session {
         }
         // Host #27: under the lifecycle contract - an attempt reset or deleted meanwhile gets nothing written.
         request_timing::measure('quba_save', fn() => lifecycle::save_usage((int) $adaptivequiz->id, $quba));
+        // Saved: the CAT model and the counters follow under the same item lock - a reset or a deletion waits for them
+        // (lifecycle contract, point 1).
+        lifecycle::checkpoint('answer:saved');
 
         if (!empty($adaptivequiz->catmodel)) {
             // The CAT model keeps its own estimate; the host only records that a question was answered.

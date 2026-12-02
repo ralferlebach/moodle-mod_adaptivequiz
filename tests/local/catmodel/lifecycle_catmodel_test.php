@@ -32,6 +32,7 @@ global $CFG;
 require_once($CFG->dirroot . '/mod/adaptivequiz/locallib.php');
 require_once($CFG->dirroot . '/mod/adaptivequiz/lib.php');
 require_once($CFG->dirroot . '/mod/adaptivequiz/tests/fixtures/concurrent_processes.php');
+require_once($CFG->dirroot . '/mod/adaptivequiz/tests/fixtures/attempt_creation_lock_test_factory.php');
 
 /**
  * The lifecycle of an attempt with a CAT model (host #27): atomic start, writes that find their attempt, a reset and
@@ -54,7 +55,13 @@ final class lifecycle_catmodel_test extends advanced_testcase {
      * Resets the hooks.
      */
     protected function tearDown(): void {
-        unset($GLOBALS['adaptivequizcatmodel_testcatmodel_oncreate'], $GLOBALS['adaptivequizcatmodel_testcatmodel_aborted']);
+        unset(
+            $GLOBALS['adaptivequizcatmodel_testcatmodel_oncreate'],
+            $GLOBALS['adaptivequizcatmodel_testcatmodel_aborted'],
+            $GLOBALS['adaptivequizcatmodel_testcatmodel_onresult'],
+            $GLOBALS['lifecyclehandshake']
+        );
+        serve_fixed_question_administration::$questionsequence = [];
         adaptivequizcatmodel_testcatmodel_reset_created();
         adaptivequizcatmodel_testcatmodel_reset_deletions();
         serve_fixed_question_administration::$questionid = null;
@@ -194,10 +201,11 @@ final class lifecycle_catmodel_test extends advanced_testcase {
         $this->assertTrue($locks[0]['meta']['locked']);
         $this->assertTrue($locks[0]['meta']['found']);
         $this->assertSame(
-            ['attempt_without_usage', 'unbound_in_progress', 'usage_without_attempt'],
+            ['unbound_valid', 'unbound_finished', 'unbound_failed', 'attempt_without_usage', 'usage_foreign',
+                'usage_shared', 'usage_without_attempt', 'catmodel'],
             array_keys(lifecycle::inventory())
         );
-        $this->assertSame(0, array_sum(array_column(lifecycle::inventory(), 'count')));
+        $this->assertSame(0, lifecycle::problems(lifecycle::inventory()));
     }
 
     /**
@@ -271,7 +279,7 @@ final class lifecycle_catmodel_test extends advanced_testcase {
         $inserted = array_search($step, lifecycle::INIT_STEPS) > array_search('insert', lifecycle::INIT_STEPS);
         $this->assertCount($inserted ? 1 : 0, $GLOBALS['adaptivequizcatmodel_testcatmodel_aborted'] ?? []);
         $this->assertTrue($this->creation_lock_free($adaptivequiz, $user->id));
-        $this->assertSame(0, array_sum(array_column(lifecycle::inventory(), 'count')));
+        $this->assertSame(0, lifecycle::problems(lifecycle::inventory()));
 
         lifecycle::simulate_fault(null);
         $this->first_request($adaptivequiz, $user);
@@ -315,7 +323,7 @@ final class lifecycle_catmodel_test extends advanced_testcase {
         $row = $DB->get_record('adaptivequiz_attempt', ['userid' => $user->id], '*', MUST_EXIST);
         $this->assertGreaterThan(0, (int) $row->uniqueid);
         $this->assertSame(1, $DB->count_records('question_attempts', ['questionusageid' => $row->uniqueid]));
-        $this->assertSame(0, array_sum(array_column(lifecycle::inventory(), 'count')));
+        $this->assertSame(0, lifecycle::problems(lifecycle::inventory()));
     }
 
     /**
@@ -324,6 +332,7 @@ final class lifecycle_catmodel_test extends advanced_testcase {
      * @param string $step
      */
     #[\PHPUnit\Framework\Attributes\TestWith(['lock'])]
+    #[\PHPUnit\Framework\Attributes\TestWith(['found'])]
     #[\PHPUnit\Framework\Attributes\TestWith(['write'])]
     #[\PHPUnit\Framework\Attributes\TestWith(['commit'])]
     public function test_a_fault_in_a_write_leaves_the_usage_as_it_was(string $step): void {
@@ -404,7 +413,7 @@ final class lifecycle_catmodel_test extends advanced_testcase {
             'attemptstate' => attempt_state::IN_PROGRESS, 'attemptstopcriteria' => '', 'questionsattempted' => 0,
             'difficultysum' => 0, 'standarderror' => 999, 'measure' => 0, 'timecreated' => time(), 'timemodified' => time(),
         ]);
-        $this->assertSame(1, lifecycle::inventory()['unbound_in_progress']['count']);
+        $this->assertSame(1, lifecycle::inventory()['unbound_valid']['count']);
 
         $attempt = $this->first_request($adaptivequiz, $user);
 
@@ -412,7 +421,7 @@ final class lifecycle_catmodel_test extends advanced_testcase {
         $this->assertSame((int) $attempt->get_quba()->get_id(), (int) $row->uniqueid);
         $this->assertSame(1, $DB->count_records('question_attempts', ['questionusageid' => $row->uniqueid]));
         $this->assertSame(0, adaptivequizcatmodel_testcatmodel_created_attempts(), 'A continued attempt is not new.');
-        $this->assertSame(0, array_sum(array_column(lifecycle::inventory(), 'count')));
+        $this->assertSame(0, lifecycle::problems(lifecycle::inventory()));
     }
 
     /**
@@ -435,16 +444,16 @@ final class lifecycle_catmodel_test extends advanced_testcase {
                     // In the middle of the start: the reset comes now.
                     $this->signal('starting');
                     $this->wait_for('resetting');
-                    // Time for the other process to reach its lock: without the lifecycle locks it would read now, before
-                    // this start commits. With them the outcome does not depend on this pause - it only lets a missing
-                    // lock show (tooth tests).
-                    usleep(500000);
+                    // Handshake: on until the other process waits for a lock this start holds (observed; see
+                    // hold_until_waited()). Without the lifecycle locks it would not wait and would read before this
+                    // start commits.
+                    $GLOBALS['lifecyclehandshake'] = $this->hold_until_waited();
                 };
                 try {
                     $attempt = $this->first_request($adaptivequiz, $user);
-                    return ['slot' => $attempt->get_question_slot_number()];
+                    return ['slot' => $attempt->get_question_slot_number(), 'handshake' => $GLOBALS['lifecyclehandshake']];
                 } catch (\moodle_exception $e) {
-                    return ['lost' => $e->errorcode];
+                    return ['lost' => $e->errorcode, 'handshake' => $GLOBALS['lifecyclehandshake']];
                 }
             }
             $this->wait_for('starting');
@@ -455,10 +464,11 @@ final class lifecycle_catmodel_test extends advanced_testcase {
 
         $this->assertArrayHasKey('ok', $answers[0], json_encode($answers));
         $this->assertArrayHasKey('ok', $answers[1], json_encode($answers));
+        $this->assertNotSame('notseen', $answers[0]['ok']['handshake'], 'The reset did not wait for the start.');
         // The reset read the attempt once its start had committed - row and CAT data - and the CAT model heard of it.
         $this->assertCount(1, $answers[1]['ok']['deleted'], json_encode($answers));
         $this->assertSame(['rows' => 0, 'usages' => 0, 'questionattempts' => 0, 'steps' => 0], $this->held($user->id));
-        $this->assertSame(0, array_sum(array_column(lifecycle::inventory(), 'count')), json_encode(lifecycle::inventory()));
+        $this->assertSame(0, lifecycle::problems(lifecycle::inventory()), json_encode(lifecycle::inventory()));
     }
 
     /**
@@ -480,16 +490,16 @@ final class lifecycle_catmodel_test extends advanced_testcase {
                 $GLOBALS['adaptivequizcatmodel_testcatmodel_oncreate'] = function (): void {
                     $this->signal('starting');
                     $this->wait_for('deleting');
-                    // Time for the other process to reach its lock: without the lifecycle locks it would read now, before
-                    // this start commits. With them the outcome does not depend on this pause - it only lets a missing
-                    // lock show (tooth tests).
-                    usleep(500000);
+                    // Handshake: on until the other process waits for a lock this start holds (observed; see
+                    // hold_until_waited()). Without the lifecycle locks it would not wait and would read before this
+                    // start commits.
+                    $GLOBALS['lifecyclehandshake'] = $this->hold_until_waited();
                 };
                 try {
                     $this->first_request($adaptivequiz, $user);
-                    return 'started';
+                    return ['started', $GLOBALS['lifecyclehandshake']];
                 } catch (\moodle_exception $e) {
-                    return $e->errorcode;
+                    return [$e->errorcode, $GLOBALS['lifecyclehandshake']];
                 }
             }
             $this->wait_for('starting');
@@ -498,10 +508,181 @@ final class lifecycle_catmodel_test extends advanced_testcase {
         });
 
         $this->assertArrayHasKey('ok', $answers[0], json_encode($answers));
+        $this->assertNotSame('notseen', $answers[0]['ok'][1], 'The deletion did not wait for the start.');
         $this->assertSame(['ok' => true], $answers[1], json_encode($answers));
         $this->assertFalse($DB->record_exists('adaptivequiz', ['id' => $adaptivequiz->id]));
         $this->assertSame(0, $DB->count_records('adaptivequiz_attempt', ['instance' => $adaptivequiz->id]));
         $this->assertSame(['rows' => 0, 'usages' => 0, 'questionattempts' => 0, 'steps' => 0], $this->held($user->id));
+    }
+
+    /**
+     * The phases of a reset and of a deletion that come while an answer is processed - after its usage is saved, before
+     * the CAT model's callback and the host's counters.
+     *
+     * @return array
+     */
+    public static function removals(): array {
+        return ['course reset' => ['reset'], 'deleting the attempt' => ['delete']];
+    }
+
+    /**
+     * A reset or a deletion that comes between saving an answer and the CAT model's callback waits until the phase of
+     * the answer has ended - the CAT model never writes for an attempt that is gone - and then removes the attempt whole
+     * (host #27, generation boundary; real processes, observed handshake). RED before 01.12.2026 evening: reset and
+     * deletion took only database row locks; the item lock of the answer did not stop them.
+     *
+     * @param string $removal
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('removals')]
+    public function test_a_removal_waits_for_the_phase_of_an_answer(string $removal): void {
+        global $DB;
+        $this->require_concurrent_processes();
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $adaptivequiz = $this->activity();
+        $user = $this->getDataGenerator()->create_user();
+        $attempt = $this->first_request($adaptivequiz, $user);
+        $row = $DB->get_record('adaptivequiz_attempt', ['userid' => $user->id], '*', MUST_EXIST);
+        $this->barriers();
+
+        $answers = $this->at_the_same_time(2, function (int $process) use ($adaptivequiz, $user, $attempt, $row, $removal) {
+            global $DB;
+            if ($process === 0) {
+                $this->setUser($user);
+                $seen = null;
+                $GLOBALS['adaptivequizcatmodel_testcatmodel_onresult'] = function () use (&$seen, $DB, $row): void {
+                    // What the CAT model would write for: the attempt must still exist.
+                    $seen = $DB->record_exists('adaptivequiz_attempt', ['id' => $row->id]);
+                };
+                $handshake = null;
+                lifecycle::simulate_fault(function (string $name) use (&$handshake): void {
+                    if ($name === 'answer:saved') {
+                        $this->signal('saved');
+                        $handshake = $this->hold_until_person_waits();
+                    }
+                });
+                cat_session::process_administered_item_result(
+                    (int) $row->uniqueid,
+                    $adaptivequiz,
+                    $attempt,
+                    $this->answer($attempt)
+                );
+                return ['callbacksaw' => $seen, 'handshake' => $handshake];
+            }
+            $this->wait_for('saved');
+            $this->announce_person_locks();
+            if ($removal === 'reset') {
+                adaptivequiz_reset_userdata((object) ['courseid' => $adaptivequiz->course, 'reset_adaptivequiz_all' => 1]);
+            } else {
+                adaptivequiz_delete_attempt($adaptivequiz, $row);
+            }
+            return ['deleted' => adaptivequizcatmodel_testcatmodel_deleted_attempts()];
+        });
+
+        $this->assertArrayHasKey('ok', $answers[0], json_encode($answers));
+        $this->assertArrayHasKey('ok', $answers[1], json_encode($answers));
+        $this->assertSame('seen', $answers[0]['ok']['handshake'], 'The removal did not wait for the answer.');
+        $this->assertTrue($answers[0]['ok']['callbacksaw'], 'The CAT model was called for an attempt that is gone.');
+        $this->assertSame([(int) $row->uniqueid], $answers[1]['ok']['deleted'], json_encode($answers));
+        $this->assertSame(['rows' => 0, 'usages' => 0, 'questionattempts' => 0, 'steps' => 0], $this->held($user->id));
+        $this->assertSame(0, lifecycle::problems(lifecycle::inventory()));
+    }
+
+    /**
+     * A usage loaded before the item lock is read again under it (host #27/#29, freshness): a request that loaded the
+     * usage, then waited while another request of the person administered the next question, goes on with that question
+     * instead of adding one to its stale copy. RED before: the stale copy got a second question in the same slot.
+     */
+    public function test_a_usage_loaded_before_the_lock_is_read_again_under_it(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $adaptivequiz = $this->activity();
+        $user = $this->getDataGenerator()->create_user();
+        $first = $this->first_request($adaptivequiz, $user);
+        cat_session::process_administered_item_result(
+            (int) $first->get_quba()->get_id(),
+            $adaptivequiz,
+            $first,
+            $this->answer($first)
+        );
+        $usageid = (int) $first->get_quba()->get_id();
+
+        // Request A loads the usage before the lock (as attempt.php did) - then request B administers the next item.
+        $stale = new attempt($adaptivequiz, $user->id);
+        $stale->set_level(5);
+        $stale->get_attempt();
+        $stale->initialize_quba();
+        $this->assertCount(1, $stale->get_quba()->get_slots());
+        serve_fixed_question_administration::$questionsequence = [$this->questionids[1], $this->questionids[2]];
+        $other = new attempt($adaptivequiz, $user->id);
+        $other->set_level(5);
+        $other->get_attempt();
+        cat_session::administer_next_item($adaptivequiz, $other);
+        $this->assertSame(2, $DB->count_records('question_attempts', ['questionusageid' => $usageid]));
+
+        cat_session::administer_next_item($adaptivequiz, $stale);
+
+        $this->assertSame(2, $stale->get_question_slot_number(), 'A goes on with the question B administered.');
+        $this->assertCount(2, $stale->get_quba()->get_slots());
+        $this->assertSame(2, $DB->count_records('question_attempts', ['questionusageid' => $usageid]));
+    }
+
+    /**
+     * The page checks its attempt and slot and renders the question under the person's item lock (host #27): busy
+     * while another request of the person runs, an error for a slot the stored usage does not hold, no form for a
+     * completed attempt.
+     */
+    public function test_the_question_is_rendered_under_the_lock(): void {
+        global $CFG, $DB;
+        $this->resetAfterTest();
+        $adaptivequiz = $this->activity();
+        $user = $this->getDataGenerator()->create_user();
+        $attempt = $this->first_request($adaptivequiz, $user);
+        $usageid = (int) $attempt->get_quba()->get_id();
+        $CFG->lock_factory = '\\' . \mod_adaptivequiz\local\attempt_creation_lock_test_factory::class;
+        $lockname = 'adaptivequiz_itemadministration_' . $adaptivequiz->id . '_' . $user->id;
+        $factory = \core\lock\lock_config::get_lock_factory('mod_adaptivequiz');
+        $render = function () use ($factory, $lockname): string {
+            // Under the lock: nobody else can take it now.
+            $this->assertFalse($factory->get_lock($lockname, 0));
+            return '<form/>';
+        };
+        $binding = \mod_adaptivequiz\local\attempt\page_binding::class;
+
+        [$row, $form] = $binding::verify_and_render($adaptivequiz, (int) $user->id, $usageid, 1, 1, $render);
+        $this->assertSame('<form/>', $form);
+        $this->assertSame((int) $attempt->get_attempt()->id, (int) $row->id);
+
+        try {
+            $binding::verify_and_render($adaptivequiz, (int) $user->id, $usageid, 1, 2, $render);
+            $this->fail('A slot the stored usage does not hold was rendered.');
+        } catch (\moodle_exception $e) {
+            $this->assertSame('lifecycle:slot:' . $usageid . ':2', $e->debuginfo);
+        }
+
+        $held = $factory->get_lock($lockname, 0);
+        $timeout = cat_session::$locktimeout;
+        cat_session::$locktimeout = 0;
+        try {
+            $binding::verify_and_render($adaptivequiz, (int) $user->id, $usageid, 1, 1, $render);
+            $this->fail('A question was rendered while another request of the person held the lock.');
+        } catch (\moodle_exception $e) {
+            $this->assertSame('attemptbusy', $e->errorcode);
+        } finally {
+            $held->release();
+            cat_session::$locktimeout = $timeout;
+        }
+
+        $DB->set_field('adaptivequiz_attempt', 'attemptstate', attempt_state::COMPLETED, ['id' => $row->id]);
+        [$row, $form] = $binding::verify_and_render(
+            $adaptivequiz,
+            (int) $user->id,
+            $usageid,
+            1,
+            1,
+            fn() => $this->fail('A completed attempt got a form.')
+        );
+        $this->assertNull($form);
     }
 
     /**
@@ -537,6 +718,11 @@ final class lifecycle_catmodel_test extends advanced_testcase {
             try {
                 if ($process <= 2) {
                     $attempt = $this->first_request($reset, $users[$process]);
+                    if (!$attempt->still_in_progress()) {
+                        // The reset came before the first question: administer_next_item() found the attempt gone and
+                        // bound nothing - the page shows no question to answer (attempt.php, evaluation null).
+                        return 'removedbeforequestion';
+                    }
                     cat_session::process_administered_item_result(
                         (int) $attempt->get_quba()->get_id(),
                         $reset,
@@ -558,12 +744,16 @@ final class lifecycle_catmodel_test extends advanced_testcase {
 
         foreach ($answers as $process => $answer) {
             $this->assertArrayHasKey('ok', $answer, "Process $process: " . json_encode($answers));
-            $this->assertContains($answer['ok'], ['answered', 'reset', 'deleted', 'attemptlost'], json_encode($answers));
+            $this->assertContains(
+                $answer['ok'],
+                ['answered', 'reset', 'deleted', 'attemptlost', 'removedbeforequestion'],
+                json_encode($answers)
+            );
         }
         $this->assertSame($before, $fingerprint(), 'The attempt of another person in another activity is unchanged.');
         $this->assertFalse($DB->record_exists('adaptivequiz_attempt', ['id' => $deletedrow->id]));
         $this->assertFalse($DB->record_exists('question_usages', ['id' => $deletedrow->uniqueid]));
-        $this->assertSame(0, array_sum(array_column(lifecycle::inventory(), 'count')), json_encode(lifecycle::inventory()));
+        $this->assertSame(0, lifecycle::problems(lifecycle::inventory()), json_encode(lifecycle::inventory()));
         // Every attempt of the reset activity left is one started after the reset, whole and in progress.
         foreach ($DB->get_records('adaptivequiz_attempt', ['instance' => $reset->id]) as $row) {
             $this->assertGreaterThan(0, (int) $row->uniqueid);

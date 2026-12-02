@@ -160,6 +160,9 @@ final class attempt_test extends advanced_testcase {
             $this->assertNull($data->$field, $field);
             unset($data->$field);
         }
+        // No failed binding of a first usage (host #27).
+        $this->assertSame(0, (int) $data->initfailed);
+        unset($data->initfailed);
 
         // Cast the float values to eliminate the data representation issues.
         $data->difficultysum = (float) $data->difficultysum;

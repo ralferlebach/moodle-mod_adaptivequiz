@@ -14,7 +14,8 @@ are missing, failed or skipped.
 
 --component: a plugin of the run; DIR is its git checkout (commit) - version.php is read from there.
 --junit:     the JUnit XML of the PHPUnit run (vendor/bin/phpunit --log-junit).
---required:  one test class per line (the short name, e.g. stop_matrix_test, or Class::method); # comments.
+--required:  one test class per line (the short name, e.g. stop_matrix_test, or Class::method), optionally
+             `>=N`: at least N test cases; # comments.
 --behat-log: the console output of the Behat run - its summary lines (scenarios, steps, reruns) are recorded.
 --required-features: one feature file name per line; each must exist under --features-dir, carry the component
              tag and no skip tag.
@@ -111,16 +112,21 @@ def read_list(path):
 
 def check_required(cases, required):
     rows, problems = [], []
-    for item in required:
+    for entry in required:
+        item, _, minimum = entry.partition(' ')
+        minimum = minimum.strip()
+        least = int(minimum[2:]) if minimum.startswith('>=') else 1
         cls, _, method = item.partition('::')
         hit = [c for c in cases if c['short'] == cls and (not method or c['name'] == method
                                                            or c['name'].startswith(method + ' '))]
         count = {s: sum(1 for c in hit if c['status'] == s) for s in ('passed', 'failed', 'error', 'skipped')}
-        ok = bool(hit) and count['failed'] == count['error'] == count['skipped'] == 0
-        rows.append({'test': item, 'run': len(hit), **count, 'assertions': sum(c['assertions'] for c in hit),
-                     'ok': ok})
+        ok = len(hit) >= least and count['failed'] == count['error'] == count['skipped'] == 0
+        rows.append({'test': item, 'run': len(hit), 'least': least, **count,
+                     'assertions': sum(c['assertions'] for c in hit), 'ok': ok})
         if not hit:
             problems.append(f'{item}: did not run')
+        elif len(hit) < least:
+            problems.append(f'{item}: {len(hit)} test cases ran, at least {least} required')
         elif not ok:
             problems.append(f'{item}: {count["failed"]} failed, {count["error"]} errors, {count["skipped"]} skipped')
     return rows, problems

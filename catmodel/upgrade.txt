@@ -1,5 +1,19 @@
 This file describes API changes for CAT model plugins.
 
+=== 02.12.2026 (mod_adaptivequiz #27, second round) ===
+
+* abort_initialization() takes the owner and the generation of the row the caller inspected:
+  abort_initialization(stdClass $adaptivequiz, int $attemptid, int $userid, int $timecreated). It removes only an
+  attempt whose first binding failed for a technical reason (column adaptivequiz_attempt.initfailed) at least 60 s
+  ago, that is in progress, has no question and no running request.
+* New, optional: lifecycle_inventory_callback(?int $instanceid): array - what the CAT model holds for attempts that
+  are gone, read only, as kind => ['class' => 'orphan' (or 'valid', 'failed', 'foreign'), 'count' => n,
+  'ids' => [...]]. lifecycle::inventory() lists it under 'catmodel', lifecycle::problems() counts its non-valid kinds.
+* set_quba_id() binds only a saved usage of the same activity that no other attempt holds; otherwise a
+  coding_exception names the reason (missing, foreign, bound); 'occupied' keeps the old message.
+* A reset and every deletion first take the item and creation locks of each person concerned; a deletion of an
+  attempt while its person is busy beyond the lock timeout ends with the error attemptbusy.
+
 === 01.12.2026 (mod_adaptivequiz #27) ===
 
 * post_create_attempt_callback($adaptivequiz, $attempt) now runs inside the transaction that inserts the attempt.

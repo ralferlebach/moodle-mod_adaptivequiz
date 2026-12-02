@@ -179,6 +179,11 @@ function adaptivequiz_allowed_attempt($maxattempts = 0, $attempts = 0) {
 function adaptivequiz_uniqueid_part_of_attempt($uniqueid, $instance, $userid) {
     global $DB;
 
+    // Host #27 (preflight 02.12.2026): an attempt whose first usage is not bound yet holds 0. No usage has that id,
+    // so 0 (or a request without one) is never part of an attempt - else it matched the person's own starting attempt.
+    if ((int) $uniqueid <= 0) {
+        return false;
+    }
     $param = ['uniqueid' => $uniqueid, 'instance' => $instance, 'userid' => $userid];
     return $DB->record_exists('adaptivequiz_attempt', $param);
 }
@@ -269,21 +274,38 @@ function adaptivequiz_update_attempt_data($uniqueid, $instance, $userid, $level,
  *
  * @param stdClass $adaptivequiz The activity instance record.
  * @param stdClass $attempt The attempt to delete.
+ * @param bool $personlocked the caller holds the person's locks already (lifecycle::lock_person())
+ * @throws moodle_exception attemptbusy when a request of the person does not end within the lock timeout
  */
-function adaptivequiz_delete_attempt(stdClass $adaptivequiz, stdClass $attempt): void {
+function adaptivequiz_delete_attempt(stdClass $adaptivequiz, stdClass $attempt, bool $personlocked = false): void {
     global $DB;
 
-    $transaction = $DB->start_delegated_transaction();
-    try {
-        // Host #27: the row as it is now, held for the deletion - a write of its usage running has committed, one
-        // that follows finds it gone. Already gone (a reset, a second click): nothing to delete.
-        $current = \mod_adaptivequiz\local\attempt\lifecycle::claim_attempt((int) $adaptivequiz->id, (int) $attempt->id);
-        if ($current !== null) {
-            adaptivequiz_delete_attempt_data($adaptivequiz, $current);
+    // Host #27: the person's requests first (lifecycle contract, point 1) - a phase running for this attempt (an
+    // answer with the CAT model's callback, a completion) ends before, none starts during the deletion.
+    $locks = [];
+    if (!$personlocked) {
+        $locks = \mod_adaptivequiz\local\attempt\lifecycle::lock_person((int) $adaptivequiz->id, (int) $attempt->userid);
+        if ($locks === null) {
+            throw new moodle_exception('attemptbusy', 'adaptivequiz', '', null, 'lifecycle:busy:' . (int) $attempt->id);
         }
-        $transaction->allow_commit();
-    } catch (Throwable $e) {
-        $transaction->rollback($e);
+    }
+    try {
+        $transaction = $DB->start_delegated_transaction();
+        try {
+            // The row as it is now, held for the deletion. Already gone (a reset, a second click): nothing to delete.
+            $current = \mod_adaptivequiz\local\attempt\lifecycle::claim_attempt(
+                (int) $adaptivequiz->id,
+                (int) $attempt->id
+            );
+            if ($current !== null) {
+                adaptivequiz_delete_attempt_data($adaptivequiz, $current);
+            }
+            $transaction->allow_commit();
+        } catch (Throwable $e) {
+            $transaction->rollback($e);
+        }
+    } finally {
+        \mod_adaptivequiz\local\attempt\lifecycle::release($locks);
     }
 }
 

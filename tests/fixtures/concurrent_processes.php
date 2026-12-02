@@ -96,6 +96,107 @@ trait mod_adaptivequiz_concurrent_processes {
     }
 
     /**
+     * Waits until some connection waits for a lock - a row lock, an advisory lock (PostgreSQL) or a user lock
+     * (MariaDB/MySQL). The handshake that shows another process is blocked by what this one holds, instead of a pause.
+     *
+     * On MariaDB/MySQL the waits are only visible with the PROCESS privilege (the CI's root user has it). Without
+     * it the handshake cannot be observed: then the caller pauses (see hold_until_waited()) and the test says so.
+     * INFORMATION_SCHEMA.INNODB_LOCK_WAITS is not enough there: on MariaDB 11.4 a locking read that waits while the
+     * optimizer reads a row by its primary key (state `Statistics`) is missing from INNODB_TRX and INNODB_LOCK_WAITS
+     * (measured 02.12.2026), so the InnoDB monitor (`SHOW ENGINE INNODB STATUS`), which lists every lock wait, is
+     * read as well.
+     *
+     * @param int $seconds bound against a hanging test
+     * @return bool|null whether a waiting connection was seen; null when waits cannot be observed here
+     */
+    protected function wait_for_lock_waiter(int $seconds = 10): ?bool {
+        global $DB;
+        if ($DB->get_dbfamily() === 'postgres') {
+            $sql = 'SELECT COUNT(1) FROM pg_locks WHERE NOT granted';
+        } else {
+            $sql = "SELECT (SELECT COUNT(1) FROM information_schema.INNODB_LOCK_WAITS)
+                         + (SELECT COUNT(1) FROM information_schema.PROCESSLIST
+                             WHERE STATE IN ('User lock', 'Waiting for user lock'))";
+        }
+        $deadline = microtime(true) + $seconds;
+        while (microtime(true) < $deadline) {
+            try {
+                $waiting = (int) $DB->get_field_sql($sql);
+            } catch (\dml_exception $e) {
+                return null;
+            }
+            if ($waiting > 0 || ($DB->get_dbfamily() === 'mysql' && $this->innodb_lock_wait())) {
+                return true;
+            }
+            usleep(5000);
+        }
+        return false;
+    }
+
+    /**
+     * MariaDB/MySQL: whether the InnoDB monitor lists a transaction waiting for a lock.
+     *
+     * @return bool
+     */
+    private function innodb_lock_wait(): bool {
+        global $DB;
+        try {
+            $status = $DB->get_records_sql('SHOW ENGINE INNODB STATUS');
+        } catch (\dml_exception $e) {
+            return false;
+        }
+        foreach ($status as $row) {
+            foreach ((array) $row as $value) {
+                if (strpos((string) $value, 'FOR THIS LOCK TO BE GRANTED') !== false) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Holds on until another process waits for a lock this one holds - observed where possible, else a pause of half a
+     * second (the only interleaving that cannot be shown here; recorded in the result).
+     *
+     * @return string 'seen', 'unobservable' or 'notseen'
+     */
+    protected function hold_until_waited(): string {
+        $seen = $this->wait_for_lock_waiter();
+        if ($seen === null) {
+            usleep(500000);
+            return 'unobservable';
+        }
+        return $seen ? 'seen' : 'notseen';
+    }
+
+    /**
+     * In the process that removes: signals each step of taking a person's locks (`person:locking`, `person:locked`).
+     */
+    protected function announce_person_locks(): void {
+        \mod_adaptivequiz\local\attempt\lifecycle::simulate_fault(function (string $name): void {
+            if (strpos($name, 'person:') === 0 && !$this->signalled($name)) {
+                $this->signal($name);
+            }
+        });
+    }
+
+    /**
+     * In the process that holds a person's lock: holds on until the other process is taking the person's locks
+     * (announce_person_locks()) and shows that it has not got them while this one holds the item lock. Moodle's lock
+     * factories poll; their waits leave no trace in the database, so the handshake runs over the barriers.
+     *
+     * @return string 'seen' or 'notseen'
+     */
+    protected function hold_until_person_waits(): string {
+        if (!$this->wait_for('person:locking', 10)) {
+            return 'notseen';
+        }
+        usleep(200000);
+        return $this->signalled('person:locked') ? 'notseen' : 'seen';
+    }
+
+    /**
      * Skips the test where processes cannot be forked.
      */
     protected function require_concurrent_processes(): void {

@@ -181,6 +181,11 @@ if (!empty($uniqueid) && confirm_sesskey()) {
         $url = new moodle_url('/mod/adaptivequiz/attempt.php', ['cmid' => $id]);
         throw new moodle_exception('submissionoutofsequencefriendlymessage', 'question', $url);
     } catch (Exception $e) {
+        // Host #27: a lost attempt is said as such (reset or deleted meanwhile), not as a failed answer.
+        if (\mod_adaptivequiz\local\attempt\lifecycle::is_lost($e)) {
+            $back = (new moodle_url('/mod/adaptivequiz/view.php', ['id' => $cm->id]))->out(false);
+            throw new moodle_exception('attemptlost', 'adaptivequiz', $back, null, $e->debuginfo ?? '');
+        }
         $url = new moodle_url('/mod/adaptivequiz/attempt.php', ['cmid' => $id]);
         $debuginfo = '';
 
@@ -224,7 +229,8 @@ if (!empty($uniqueid)) {
 // Which attempt and which question this request is about - the first question of a new attempt or a
 // later one (mod_adaptivequiz #17).
 request_timing::set_attempt((int) $attemptrecord->id, (int) $attemptrecord->questionsattempted + 1);
-$adaptiveattempt->initialize_quba();
+// The usage is loaded by cat_session::administer_next_item(), under the item lock (host #27/#29): loaded here, before
+// the lock, it could be stale by the time the next item is chosen.
 
 try {
     $evaluation = request_timing::measure(
@@ -317,11 +323,18 @@ if (is_null($nextdiff)) {
 // Host #27 AK01: a question is rendered only for the attempt it belongs to - read again before any output. An attempt
 // removed meanwhile (reset, deletion) ends the request with an error, not with a question form, and no new attempt
 // is started for it; one completed meanwhile shows its result.
-$attemptrecord = \mod_adaptivequiz\local\attempt\page_binding::verify(
+// The question is rendered under the person's item lock, right after that check: a reset or a deletion waits until
+// the form exists - after it is delivered, its answer finds the attempt gone (host #27, 01.12.2026 evening).
+[$attemptrecord, $questionform] = \mod_adaptivequiz\local\attempt\page_binding::verify_and_render(
     $adaptivequiz,
     (int) $USER->id,
     (int) $quba->get_id(),
-    (int) $cm->id
+    (int) $cm->id,
+    (int) $slot,
+    fn(stdClass $attemptrecord) => request_timing::measure(
+        'render_question',
+        fn() => $output->question_submit_form($id, $quba, $slot, $level, $attemptrecord->questionsattempted + 1)
+    )
 );
 if ($attemptrecord->attemptstate !== \mod_adaptivequiz\local\attempt\attempt_state::IN_PROGRESS) {
     $finished = ['cmid' => $cm->id, 'id' => $cm->instance, 'uattid' => (int) $attemptrecord->uniqueid];
@@ -365,11 +378,8 @@ if (!empty($adaptivequiz->password) && empty($condition)) {
         echo $output->container_end();
     }
 
-    // The question as it is put on the page, measured on its own (mod_adaptivequiz #17).
-    echo request_timing::measure(
-        'render_question',
-        fn() => $output->question_submit_form($id, $quba, $slot, $level, $attemptrecord->questionsattempted + 1)
-    );
+    // The question as rendered under the lock above (measured on its own, mod_adaptivequiz #17).
+    echo $questionform;
 
     if ($adaptivequiz->debuginfoenable) {
         echo $output->container_start();

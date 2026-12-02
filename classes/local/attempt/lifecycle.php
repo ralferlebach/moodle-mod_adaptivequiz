@@ -28,17 +28,25 @@ use stdClass;
  *
  * The contract, in the order the locks are taken:
  *
- * 1. The Moodle lock of the person (`adaptivequiz_itemadministration_<activity>_<user>`, then
- *    `adaptivequiz_attemptcreate_<activity>_<user>`), where a path needs one. No path waits for a Moodle lock while it
- *    holds a database lock of this contract.
+ * 1. The Moodle locks of the person (`adaptivequiz_itemadministration_<activity>_<user>`, then
+ *    `adaptivequiz_attemptcreate_<activity>_<user>`). A request holds the item lock for a whole phase of an attempt:
+ *    selecting and binding an item, processing an answer with the CAT model's callback and the host's counters,
+ *    completing, resuming. A reset and every deletion take both locks of each person whose attempts they remove
+ *    (lock_person(), 01.12.2026 evening): they wait until the phase running has ended, and no phase of that person
+ *    starts while they remove - no CAT write, no counter, no grade for an attempt that is gone. No path waits for a
+ *    Moodle lock while it holds a database lock of this contract; the locks of several people are taken in the order
+ *    of their user ids.
  * 2. The row of the activity, inside a transaction: shared by everything that adds to an attempt - the first
- *    initialization and every write of a usage -, exclusive for a reset and the deletion of the activity. A reset waits
- *    for the writes running, and no write or start runs during a reset. Shared locks do not wait for each other: the
- *    starts of different people in one activity run side by side. A Moodle lock has no shared mode; one exclusive lock
- *    per activity would make all first starts of a class wait for each other.
- * 3. The row of the attempt: shared by a write of its usage, exclusive for the deletion of that attempt.
+ *    initialization and every write of a usage -, exclusive while a reset reads its generation and for the deletion of
+ *    the activity. Shared locks do not wait for each other: the starts of different people in one activity run side
+ *    by side. A Moodle lock has no shared mode; one exclusive lock per activity would make all first starts of a class
+ *    wait for each other.
+ * 3. The row of the attempt: shared by a write of its usage, exclusive for binding its first usage and for its
+ *    deletion.
  *
  * The database sees every lock of 2. and 3.: a deadlock among them is detected and broken by it, not left to hang.
+ * Every usage written or bound is checked to be one of the activity (component, context of its course module) and, on
+ * binding, to belong to no other attempt.
  *
  * Start (AK02), in two atomic steps:
  * - initialize(): the activity shared, the insert and the callback of the CAT model - one transaction. A failure leaves
@@ -62,11 +70,17 @@ final class lifecycle {
     /** @var string[] The steps of a first initialization, in their order; a fault can be injected before each. */
     public const INIT_STEPS = ['lock', 'insert', 'callback', 'commit'];
 
-    /** @var string[] The steps of a write of a usage, and of binding the first usage (prefix 'write:' or 'bind:'). */
-    public const WRITE_STEPS = ['lock', 'write', 'commit'];
+    /** @var string[] The steps of a write of a usage (prefix 'write:'); binding the first usage has all but 'found' ('bind:'). */
+    public const WRITE_STEPS = ['lock', 'found', 'write', 'commit'];
 
-    /** @var int Seconds an attempt must be old before abort_initialization() may remove it. */
+    /** @var int Seconds since binding the first usage failed before abort_initialization() may remove the attempt. */
     public const ABORT_MINIMUM_AGE = 60;
+
+    /** @var string[] Prefixes of the Moodle locks of a person in an activity, in the order they are taken. */
+    public const PERSON_LOCKS = ['adaptivequiz_itemadministration_', 'adaptivequiz_attemptcreate_'];
+
+    /** @var int Seconds a reset or a deletion waits for the requests of a person to end (lock_person()). */
+    public static int $personlocktimeout = 30;
 
     /** @var \Closure|null Unit tests only: called with the name of each step before it runs; may throw. */
     private static ?\Closure $fault = null;
@@ -78,6 +92,16 @@ final class lifecycle {
      */
     public static function simulate_fault(?\Closure $fault): void {
         self::$fault = $fault;
+    }
+
+    /**
+     * A named point of a phase outside this class (`answer:saved`, `item:selected`): the fault hook of tests runs there,
+     * as before each step here. Nothing happens in production.
+     *
+     * @param string $name
+     */
+    public static function checkpoint(string $name): void {
+        self::step($name);
     }
 
     /**
@@ -165,6 +189,102 @@ final class lifecycle {
     }
 
     /**
+     * Whether an exception says the attempt is gone (as opposed to a technical failure).
+     *
+     * @param \Throwable $e
+     * @return bool
+     */
+    public static function is_lost(\Throwable $e): bool {
+        return $e instanceof moodle_exception && $e->errorcode === 'attemptlost';
+    }
+
+    /**
+     * Takes the Moodle locks of a person in an activity: item administration, then creation (point 1 of the contract).
+     *
+     * For a reset and every deletion - before any database lock of this contract is held.
+     *
+     * @param int $instanceid
+     * @param int $userid
+     * @param int|null $timeout seconds per lock; null: $personlocktimeout
+     * @return \core\lock\lock[]|null the locks held, to be given to release(); null when one was not had in time
+     */
+    public static function lock_person(int $instanceid, int $userid, ?int $timeout = null): ?array {
+        $factory = \core\lock\lock_config::get_lock_factory('mod_adaptivequiz');
+        $held = [];
+        self::step('person:locking');
+        request_timing::start('lifecycle_person');
+        foreach (self::PERSON_LOCKS as $prefix) {
+            $lock = $factory->get_lock($prefix . $instanceid . '_' . $userid, $timeout ?? self::$personlocktimeout);
+            if (!$lock) {
+                self::release($held);
+                request_timing::stop('lifecycle_person', ['acquired' => false]);
+                return null;
+            }
+            $held[] = $lock;
+        }
+        request_timing::stop('lifecycle_person', ['acquired' => true]);
+        self::step('person:locked');
+        return $held;
+    }
+
+    /**
+     * Releases locks of lock_person(), the last first.
+     *
+     * @param \core\lock\lock[] $locks
+     */
+    public static function release(array $locks): void {
+        foreach (array_reverse($locks) as $lock) {
+            $lock->release();
+        }
+    }
+
+    /**
+     * Whether a usage belongs to the activity: component mod_adaptivequiz, context of the activity's course module. One
+     * indexed read; not cached - ids of deleted activities and contexts can come back (a restored site, the tests).
+     *
+     * @param int $instanceid
+     * @param int $contextid
+     * @param string $component
+     * @return bool
+     */
+    private static function usage_of_activity(int $instanceid, int $contextid, string $component): bool {
+        global $DB;
+        if ($component !== 'mod_adaptivequiz') {
+            return false;
+        }
+        return $DB->record_exists_sql(
+            "SELECT 1
+               FROM {context} ctx
+               JOIN {course_modules} cm ON cm.id = ctx.instanceid
+               JOIN {modules} m ON m.id = cm.module AND m.name = 'adaptivequiz'
+              WHERE ctx.id = :contextid AND ctx.contextlevel = :level AND cm.instance = :instance",
+            ['contextid' => $contextid, 'level' => CONTEXT_MODULE, 'instance' => $instanceid]
+        );
+    }
+
+    /**
+     * Whether a usage in memory has been saved: an unsaved usage carries a temporary, non-numeric id.
+     *
+     * @param question_usage_by_activity $quba
+     * @return bool
+     */
+    public static function is_saved(question_usage_by_activity $quba): bool {
+        return ctype_digit((string) $quba->get_id());
+    }
+
+    /**
+     * Refuses a usage in memory that is not one of the activity.
+     *
+     * @param int $instanceid
+     * @param question_usage_by_activity $quba
+     */
+    private static function require_usage_of_activity(int $instanceid, question_usage_by_activity $quba): void {
+        if (!self::usage_of_activity($instanceid, (int) $quba->get_owning_context()->id, $quba->get_owning_component())) {
+            throw self::lost('foreignusage', self::is_saved($quba) ? (int) $quba->get_id() : 0);
+        }
+    }
+
+    /**
      * The first initialization of an attempt (AK02): the row and the callback of the CAT model, in one transaction.
      *
      * The caller holds the creation lock of the person and has found no attempt in progress. The usage follows with
@@ -217,17 +337,23 @@ final class lifecycle {
      * @param int $instanceid
      * @param int $usageid the usage written to
      * @param callable $write fn(stdClass $attemptrow): mixed
+     * @param question_usage_by_activity|null $quba the usage in memory, checked to be one of the activity
      * @return mixed what $write returns
      */
-    public static function write(int $instanceid, int $usageid, callable $write) {
+    public static function write(int $instanceid, int $usageid, callable $write, ?question_usage_by_activity $quba = null) {
         global $DB;
         $transaction = $DB->start_delegated_transaction();
         try {
             self::step('write:lock');
+            if ($quba !== null) {
+                self::require_usage_of_activity($instanceid, $quba);
+            }
             self::share_activity($instanceid);
             $id = $usageid > 0
                 ? $DB->get_field('adaptivequiz_attempt', 'id', ['uniqueid' => $usageid, 'instance' => $instanceid])
                 : false;
+            // Found without a lock; held, the row is checked again - a binding may have changed it in between.
+            self::step('write:found');
             $attempt = $id ? self::lock_row('adaptivequiz_attempt', (int) $id, false) : null;
             if ($attempt === null || (int) $attempt->uniqueid !== $usageid) {
                 throw self::lost('usage', $usageid);
@@ -252,7 +378,12 @@ final class lifecycle {
      * @param question_usage_by_activity $quba
      */
     public static function save_usage(int $instanceid, question_usage_by_activity $quba): void {
-        self::write($instanceid, (int) $quba->get_id(), fn() => question_engine::save_questions_usage_by_activity($quba));
+        self::write(
+            $instanceid,
+            (int) $quba->get_id(),
+            fn() => question_engine::save_questions_usage_by_activity($quba),
+            $quba
+        );
     }
 
     /**
@@ -268,6 +399,7 @@ final class lifecycle {
         $transaction = $DB->start_delegated_transaction();
         try {
             self::step('bind:lock');
+            self::require_usage_of_activity($instanceid, $quba);
             self::share_activity($instanceid);
             $attempt = self::lock_row('adaptivequiz_attempt', $attemptid, true);
             if ($attempt === null || (int) $attempt->instance !== $instanceid) {
@@ -279,28 +411,72 @@ final class lifecycle {
             if ((int) $attempt->uniqueid !== 0) {
                 throw new coding_exception('The question usage of this attempt is already set.');
             }
+            if (self::is_saved($quba) && $DB->record_exists('adaptivequiz_attempt', ['uniqueid' => $quba->get_id()])) {
+                // A usage saved before and bound to another attempt is never bound a second time.
+                throw self::lost('boundusage', (int) $quba->get_id());
+            }
             self::step('bind:write');
             question_engine::save_questions_usage_by_activity($quba);
-            $DB->set_field('adaptivequiz_attempt', 'uniqueid', $quba->get_id(), ['id' => $attemptid]);
+            // The binding clears the mark of an earlier failed binding (abort_initialization()).
+            $DB->execute(
+                'UPDATE {adaptivequiz_attempt} SET uniqueid = :usage, initfailed = 0 WHERE id = :id',
+                ['usage' => $quba->get_id(), 'id' => $attemptid]
+            );
             self::step('bind:commit');
             $transaction->allow_commit();
         } catch (\Throwable $e) {
-            $transaction->rollback($e);
+            try {
+                $transaction->rollback($e);
+            } finally {
+                if (!self::is_lost($e) && !($e instanceof coding_exception)) {
+                    self::mark_initfailed($attemptid);
+                }
+            }
+        }
+    }
+
+    /**
+     * Marks an attempt whose first usage could not be bound for a technical reason (AK04): the positive criterion of
+     * abort_initialization(). Only an attempt still without a usage and in progress is marked; the next successful
+     * binding clears the mark.
+     *
+     * @param int $attemptid
+     */
+    private static function mark_initfailed(int $attemptid): void {
+        global $DB;
+        try {
+            if ($DB->is_transaction_started()) {
+                // Inside a caller's transaction the mark would go with its rollback; the attempt stays unmarked.
+                return;
+            }
+            $DB->execute(
+                'UPDATE {adaptivequiz_attempt} SET initfailed = :now
+                  WHERE id = :id AND uniqueid = 0 AND attemptstate = :inprogress',
+                ['now' => time(), 'id' => $attemptid, 'inprogress' => attempt_state::IN_PROGRESS]
+            );
+        } catch (\Throwable $ignored) {
+            // The binding failed already; a failed mark leaves the attempt as a valid one without a usage.
+            debugging('lifecycle: marking a failed binding failed: ' . $ignored->getMessage(), DEBUG_DEVELOPER);
         }
     }
 
     /**
      * Binds a usage saved by the caller to an attempt - the API `attempt::set_quba_id()` of tools and tests that build
      * their own usage (local_catquiz's tests, its benchmark). Under the lifecycle locks, for an attempt still in
-     * progress. An attempt without a usage gets it; an empty usage that exists is replaced and deleted, which orphans
-     * nothing. A usage with questions is never replaced.
+     * progress. Refused, with the reason, and nothing written:
+     * - `missing`: the usage does not exist;
+     * - `foreign`: it is not one of this activity (component, context of its course module);
+     * - `bound`: another attempt has it;
+     * - `occupied`: the attempt has this usage already, or one that holds questions, or one that is not of this
+     *   activity. Replaced - and deleted, which orphans nothing - is only an empty usage of this activity that the
+     *   attempt itself holds.
      *
      * @param int $instanceid
      * @param int $attemptid
      * @param int $usageid the usage to bind, saved
-     * @return bool false when the attempt has this or another usage with questions already (the caller refuses)
+     * @return string 'adopted' or the reason against it
      */
-    public static function adopt_usage(int $instanceid, int $attemptid, int $usageid): bool {
+    public static function adopt_usage(int $instanceid, int $attemptid, int $usageid): string {
         global $DB;
         $transaction = $DB->start_delegated_transaction();
         try {
@@ -312,26 +488,63 @@ final class lifecycle {
             if ($attempt->attemptstate !== attempt_state::IN_PROGRESS) {
                 throw self::lost('state', $attemptid);
             }
-            $current = (int) $attempt->uniqueid;
-            // Replaced is only an empty usage that exists - the attempt's own from its start; never one with
-            // questions, never the same one twice, and never a usage that is not there (it cannot be told apart).
-            $replaceable = $current === 0 || ($current !== $usageid
-                && $DB->record_exists('question_usages', ['id' => $current])
-                && !$DB->record_exists('question_attempts', ['questionusageid' => $current]));
-            if (!$replaceable) {
-                $transaction->allow_commit();
-                return false;
-            }
-            $DB->set_field('adaptivequiz_attempt', 'uniqueid', $usageid, ['id' => $attemptid]);
-            if ($current > 0) {
-                question_engine::delete_questions_usage_by_activity($current);
-                $DB->delete_records('question_usages', ['id' => $current]);
+            $verdict = self::adoptable($instanceid, $attempt, $usageid);
+            if ($verdict === 'adopted') {
+                $current = (int) $attempt->uniqueid;
+                $DB->execute(
+                    'UPDATE {adaptivequiz_attempt} SET uniqueid = :usage, initfailed = 0 WHERE id = :id',
+                    ['usage' => $usageid, 'id' => $attemptid]
+                );
+                if ($current > 0) {
+                    question_engine::delete_questions_usage_by_activity($current);
+                    $DB->delete_records('question_usages', ['id' => $current]);
+                }
             }
             $transaction->allow_commit();
-            return true;
+            return $verdict;
         } catch (\Throwable $e) {
             $transaction->rollback($e);
         }
+    }
+
+    /**
+     * Whether a usage may be bound to a locked attempt (see adopt_usage()).
+     *
+     * @param int $instanceid
+     * @param stdClass $attempt
+     * @param int $usageid
+     * @return string 'adopted' or the reason against it
+     */
+    private static function adoptable(int $instanceid, stdClass $attempt, int $usageid): string {
+        global $DB;
+        $usage = $usageid > 0 ? $DB->get_record('question_usages', ['id' => $usageid], 'id, contextid, component') : false;
+        if (!$usage) {
+            return 'missing';
+        }
+        if (!self::usage_of_activity($instanceid, (int) $usage->contextid, (string) $usage->component)) {
+            return 'foreign';
+        }
+        $current = (int) $attempt->uniqueid;
+        if ($current === $usageid) {
+            return 'occupied';
+        }
+        $bound = $DB->record_exists_select(
+            'adaptivequiz_attempt',
+            'uniqueid = :usage AND id <> :id',
+            ['usage' => $usageid, 'id' => $attempt->id]
+        );
+        if ($bound) {
+            return 'bound';
+        }
+        if ($current > 0) {
+            $own = $DB->get_record('question_usages', ['id' => $current], 'id, contextid, component');
+            $replaceable = $own && self::usage_of_activity($instanceid, (int) $own->contextid, (string) $own->component)
+                && !$DB->record_exists('question_attempts', ['questionusageid' => $current]);
+            if (!$replaceable) {
+                return 'occupied';
+            }
+        }
+        return 'adopted';
     }
 
     /**
@@ -351,42 +564,60 @@ final class lifecycle {
     }
 
     /**
-     * Removes an attempt whose initialization truly failed (AK04) - safe to call from anywhere, also from the lab.
+     * Removes an attempt whose start failed (AK04) - the one way to do it, also for the lab; nothing goes around it.
      *
-     * `uniqueid = 0` alone is no proof: the attempt may be in its first initialization right now, or between its
-     * start and its first question. An attempt is removed only when all of this holds, checked under its locks:
-     * - it is in progress, of this activity and at least ABORT_MINIMUM_AGE seconds old;
-     * - no request works on it: the item lock and the creation lock of its person are free;
-     * - its usage has no question attempt (or it has no usage, from before this version);
-     * - it is still the same row when it is removed (deleted as by delattempt.php, with the CAT model's callback).
+     * `uniqueid = 0`, age and emptiness are no proof: a start may be waiting for its first question (a CAT model that
+     * cannot go on until its settings are corrected), or be resumed by a later request. Removed is only an attempt
+     * that all of this describes, checked under its locks:
+     * - the caller names its owner and its generation (`timecreated`) - the exact attempt it inspected;
+     * - positive criterion: binding its first usage failed for a technical reason (`initfailed`, set by bind()), at
+     *   least ABORT_MINIMUM_AGE seconds ago, and no binding has succeeded since;
+     * - in progress, of this activity; no request works on it (the person's locks are free);
+     * - its usage, if any, holds no question attempt.
+     * It is deleted as by delattempt.php, with the CAT model's callback.
      *
      * @param stdClass $adaptivequiz
      * @param int $attemptid
+     * @param int $userid the owner the caller expects
+     * @param int $timecreated the generation the caller expects
      * @param int|null $now for tests
-     * @return string 'aborted' or why not: 'gone', 'state', 'young', 'busy', 'questions'
+     * @return string 'aborted' or why not: 'gone', 'generation', 'state', 'notfailed', 'young', 'busy', 'questions'
      */
-    public static function abort_initialization(stdClass $adaptivequiz, int $attemptid, ?int $now = null): string {
+    public static function abort_initialization(
+        stdClass $adaptivequiz,
+        int $attemptid,
+        int $userid,
+        int $timecreated,
+        ?int $now = null
+    ): string {
         global $CFG, $DB;
         require_once($CFG->dirroot . '/mod/adaptivequiz/locallib.php');
         $row = $DB->get_record('adaptivequiz_attempt', ['id' => $attemptid, 'instance' => $adaptivequiz->id]);
         if (!$row) {
             return 'gone';
         }
-        $factory = \core\lock\lock_config::get_lock_factory('mod_adaptivequiz');
-        $held = [];
+        if ((int) $row->userid !== $userid || (int) $row->timecreated !== $timecreated) {
+            return 'generation';
+        }
+        $locks = self::lock_person((int) $adaptivequiz->id, $userid, 0);
+        if ($locks === null) {
+            return 'busy';
+        }
         try {
-            foreach (['adaptivequiz_itemadministration_', 'adaptivequiz_attemptcreate_'] as $prefix) {
-                $lock = $factory->get_lock($prefix . $adaptivequiz->id . '_' . $row->userid, 0);
-                if (!$lock) {
-                    return 'busy';
-                }
-                $held[] = $lock;
-            }
             $transaction = $DB->start_delegated_transaction();
             try {
-                $verdict = self::abortable(self::claim_attempt((int) $adaptivequiz->id, $attemptid), $now ?? time());
+                $verdict = self::abortable(
+                    self::claim_attempt((int) $adaptivequiz->id, $attemptid),
+                    $userid,
+                    $timecreated,
+                    $now ?? time()
+                );
                 if ($verdict === 'aborted') {
-                    adaptivequiz_delete_attempt($adaptivequiz, $DB->get_record('adaptivequiz_attempt', ['id' => $attemptid]));
+                    adaptivequiz_delete_attempt(
+                        $adaptivequiz,
+                        $DB->get_record('adaptivequiz_attempt', ['id' => $attemptid]),
+                        true
+                    );
                 }
                 $transaction->allow_commit();
                 return $verdict;
@@ -394,28 +625,34 @@ final class lifecycle {
                 $transaction->rollback($e);
             }
         } finally {
-            foreach (array_reverse($held) as $lock) {
-                $lock->release();
-            }
+            self::release($locks);
         }
     }
 
     /**
-     * Whether a locked attempt row may be removed as an aborted initialization.
+     * Whether a locked attempt row may be removed as an aborted start.
      *
      * @param stdClass|null $row
+     * @param int $userid
+     * @param int $timecreated
      * @param int $now
      * @return string 'aborted' or the reason against it
      */
-    private static function abortable(?stdClass $row, int $now): string {
+    private static function abortable(?stdClass $row, int $userid, int $timecreated, int $now): string {
         global $DB;
         if ($row === null) {
             return 'gone';
         }
+        if ((int) $row->userid !== $userid || (int) $row->timecreated !== $timecreated) {
+            return 'generation';
+        }
         if ($row->attemptstate !== attempt_state::IN_PROGRESS) {
             return 'state';
         }
-        if ($now - (int) $row->timecreated < self::ABORT_MINIMUM_AGE) {
+        if (empty($row->initfailed)) {
+            return 'notfailed';
+        }
+        if ($now - (int) $row->initfailed < self::ABORT_MINIMUM_AGE) {
             return 'young';
         }
         if ((int) $row->uniqueid > 0 && $DB->record_exists('question_attempts', ['questionusageid' => $row->uniqueid])) {
@@ -425,34 +662,93 @@ final class lifecycle {
     }
 
     /**
-     * A read-only inventory of what the lifecycle should never leave (AK05) - nothing is repaired.
+     * A read-only inventory (AK05) - nothing is repaired, nothing is deleted.
+     *
+     * Each kind has a class:
+     * - `valid`: allowed states - in progress without a usage and no failed binding (between start and first question,
+     *   or waiting for its CAT model), finished without a usage (stopped before a first question);
+     * - `failed`: in progress, binding its first usage failed (abort_initialization() may remove it);
+     * - `orphan`: a row whose usage is gone, a usage of the module that no row holds;
+     * - `foreign`: a row whose usage is not one of its activity, a usage held by more than one row.
+     * Under `catmodel`, what each installed CAT model reports about its own rows (`lifecycle_inventory_callback`).
      *
      * @param int|null $instanceid one activity, or all
-     * @return array counts and up to 50 ids per kind: rows without their usage, usages of the module without a row,
-     *     rows in progress without a usage (from before this version)
+     * @return array kind => ['class' => ..., 'count' => n, 'ids' => up to 50 ids]; 'catmodel' => [component => array]
      */
     public static function inventory(?int $instanceid = null): array {
         global $DB;
         $where = $instanceid ? ' AND a.instance = :instance' : '';
-        $params = $instanceid ? ['instance' => $instanceid] : [];
+        $params = ['inprogress' => attempt_state::IN_PROGRESS, 'component' => 'mod_adaptivequiz', 'level' => CONTEXT_MODULE,
+            'module' => 'adaptivequiz'] + ($instanceid ? ['instance' => $instanceid] : []);
         $kinds = [
-            'attempt_without_usage' => "SELECT a.id FROM {adaptivequiz_attempt} a
+            'unbound_valid' => ['valid', "SELECT a.id FROM {adaptivequiz_attempt} a
+                WHERE a.uniqueid = 0 AND a.attemptstate = :inprogress AND a.initfailed = 0{$where} ORDER BY a.id"],
+            'unbound_finished' => ['valid', "SELECT a.id FROM {adaptivequiz_attempt} a
+                WHERE a.uniqueid = 0 AND a.attemptstate <> :inprogress{$where} ORDER BY a.id"],
+            'unbound_failed' => ['failed', "SELECT a.id FROM {adaptivequiz_attempt} a
+                WHERE a.uniqueid = 0 AND a.attemptstate = :inprogress AND a.initfailed > 0{$where} ORDER BY a.id"],
+            'attempt_without_usage' => ['orphan', "SELECT a.id FROM {adaptivequiz_attempt} a
                 LEFT JOIN {question_usages} qu ON qu.id = a.uniqueid
-                WHERE a.uniqueid > 0 AND qu.id IS NULL{$where} ORDER BY a.id",
-            'unbound_in_progress' => "SELECT a.id FROM {adaptivequiz_attempt} a
-                WHERE a.uniqueid = 0 AND a.attemptstate = :inprogress{$where} ORDER BY a.id",
+                WHERE a.uniqueid > 0 AND qu.id IS NULL{$where} ORDER BY a.id"],
+            'usage_foreign' => ['foreign', "SELECT a.id FROM {adaptivequiz_attempt} a
+                JOIN {question_usages} qu ON qu.id = a.uniqueid
+                LEFT JOIN {context} ctx ON ctx.id = qu.contextid AND ctx.contextlevel = :level
+                LEFT JOIN {course_modules} cm ON cm.id = ctx.instanceid AND cm.instance = a.instance
+                LEFT JOIN {modules} m ON m.id = cm.module AND m.name = :module
+                WHERE a.uniqueid > 0 AND (qu.component <> :component OR m.id IS NULL){$where} ORDER BY a.id"],
+            'usage_shared' => ['foreign', "SELECT a.id FROM {adaptivequiz_attempt} a
+                WHERE a.uniqueid > 0{$where} AND a.uniqueid IN (
+                    SELECT b.uniqueid FROM {adaptivequiz_attempt} b WHERE b.uniqueid > 0
+                     GROUP BY b.uniqueid HAVING COUNT(1) > 1) ORDER BY a.id"],
         ];
         if (!$instanceid) {
-            $kinds['usage_without_attempt'] = "SELECT qu.id FROM {question_usages} qu
+            $kinds['usage_without_attempt'] = ['orphan', "SELECT qu.id FROM {question_usages} qu
                 LEFT JOIN {adaptivequiz_attempt} a ON a.uniqueid = qu.id
-                WHERE qu.component = :component AND a.id IS NULL ORDER BY qu.id";
+                WHERE qu.component = :component AND a.id IS NULL ORDER BY qu.id"];
+        } else {
+            $kinds['usage_without_attempt'] = ['orphan', "SELECT qu.id FROM {question_usages} qu
+                JOIN {context} ctx ON ctx.id = qu.contextid AND ctx.contextlevel = :level
+                JOIN {course_modules} cm ON cm.id = ctx.instanceid AND cm.instance = :instance
+                JOIN {modules} m ON m.id = cm.module AND m.name = :module
+                LEFT JOIN {adaptivequiz_attempt} a ON a.uniqueid = qu.id
+                WHERE qu.component = :component AND a.id IS NULL ORDER BY qu.id"];
         }
-        $params += ['inprogress' => attempt_state::IN_PROGRESS, 'component' => 'mod_adaptivequiz'];
         $result = [];
-        foreach ($kinds as $kind => $sql) {
-            $ids = array_map('intval', $DB->get_fieldset_sql($sql, $params));
-            $result[$kind] = ['count' => count($ids), 'ids' => array_slice($ids, 0, 50)];
+        foreach ($kinds as $kind => [$class, $sql]) {
+            // Only the parameters this query names: the database layer refuses others.
+            $used = array_filter($params, fn($key) => strpos($sql, ':' . $key) !== false, ARRAY_FILTER_USE_KEY);
+            $ids = array_map('intval', $DB->get_fieldset_sql($sql, $used));
+            $result[$kind] = ['class' => $class, 'count' => count($ids), 'ids' => array_slice($ids, 0, 50)];
+        }
+        $result['catmodel'] = [];
+        foreach (get_plugin_list_with_function('adaptivequizcatmodel', 'lifecycle_inventory_callback') as $component => $fn) {
+            try {
+                $result['catmodel'][$component] = (array) $fn($instanceid);
+            } catch (\Throwable $e) {
+                $result['catmodel'][$component] = ['error' => get_class($e)];
+            }
         }
         return $result;
+    }
+
+    /**
+     * How many rows of an inventory are not allowed: classes failed, orphan and foreign - the host's and those its CAT
+     * models report in the same form (a kind with 'class' and 'count'; an entry without them is not counted).
+     *
+     * @param array $inventory of inventory()
+     * @return int
+     */
+    public static function problems(array $inventory): int {
+        $count = 0;
+        $entries = array_diff_key($inventory, ['catmodel' => true]);
+        foreach ($inventory['catmodel'] ?? [] as $kinds) {
+            $entries = array_merge($entries, array_values(array_filter((array) $kinds, 'is_array')));
+        }
+        foreach ($entries as $entry) {
+            if (isset($entry['class'], $entry['count']) && $entry['class'] !== 'valid') {
+                $count += (int) $entry['count'];
+            }
+        }
+        return $count;
     }
 }

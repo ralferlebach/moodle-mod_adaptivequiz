@@ -123,6 +123,10 @@ function adaptivequizcatmodel_testcatmodel_post_process_item_result_callback(
 ): void {
     $GLOBALS['adaptivequizcatmodel_testcatmodel_processeditems'] =
         ($GLOBALS['adaptivequizcatmodel_testcatmodel_processeditems'] ?? 0) + 1;
+    // A test can look here at what the CAT model would write for - the attempt must still exist (host #27).
+    if (!empty($GLOBALS['adaptivequizcatmodel_testcatmodel_onresult'])) {
+        ($GLOBALS['adaptivequizcatmodel_testcatmodel_onresult'])($quba, $attempt);
+    }
 }
 
 /**

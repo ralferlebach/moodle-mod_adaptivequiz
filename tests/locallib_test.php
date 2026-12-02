@@ -365,6 +365,14 @@ final class locallib_test extends advanced_testcase {
 
         $this->assertFalse(adaptivequiz_uniqueid_part_of_attempt($uniqueid, $adaptivequiz2->id, $user1->id));
         $this->assertFalse(adaptivequiz_uniqueid_part_of_attempt($uniqueid, $adaptivequiz2->id, $user2->id));
+
+        // Host #27: an attempt that starts holds 0 until its first usage is bound. A request with 0 is not part of it
+        // (preflight 02.12.2026: an answer with 0 matched the starting attempt of the same person).
+        $GLOBALS['DB']->insert_record('adaptivequiz_attempt', (object) ['instance' => $adaptivequiz1->id,
+            'userid' => $user2->id, 'uniqueid' => 0, 'attemptstate' => 'inprogress', 'attemptstopcriteria' => '',
+            'timecreated' => time(), 'timemodified' => time()]);
+        $this->assertFalse(adaptivequiz_uniqueid_part_of_attempt(0, $adaptivequiz1->id, $user2->id));
+        $this->assertFalse(adaptivequiz_uniqueid_part_of_attempt('0', $adaptivequiz1->id, $user2->id));
     }
 
     /**

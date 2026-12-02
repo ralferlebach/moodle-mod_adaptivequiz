@@ -127,7 +127,7 @@ final class slot_scaling_test extends advanced_testcase {
         $next = new attempt($adaptivequiz, $user->id);
         $next->set_level(5);
         $next->get_attempt();
-        $next->initialize_quba();
+        // As attempt.php does now: the usage is loaded under the item lock, by administer_next_item() (host #27).
         $this->assertNotNull(cat_session::administer_next_item($adaptivequiz, $next));
         // The fixture names the same question each time: the host asks again and administers it as a duplicate.
         $this->resetDebugging();

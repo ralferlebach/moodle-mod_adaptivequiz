@@ -26,6 +26,7 @@
 
 defined('MOODLE_INTERNAL') || die();
 
+$string['attemptbusy'] = 'An diesem Versuch wird gerade gearbeitet. Bitte versuchen Sie es gleich noch einmal.';
 $string['attemptcreatelocktimeout'] = 'Ihr Versuch wird gerade in einem anderen Fenster oder Tab gestartet. Bitte warten Sie einen Moment und versuchen Sie es erneut.';
 $string['attemptexpiredended'] = 'Die Zeit für Ihren vorherigen Versuch war abgelaufen, deshalb wurde er beendet. Sie können einen neuen Versuch beginnen.';
 $string['attemptlost'] = 'Dieser Versuch existiert nicht mehr - er wurde zurückgesetzt oder gelöscht. Bitte starten Sie die Aktivität erneut.';
@@ -60,6 +61,7 @@ $string['passscorenorange'] = 'Eine Bestehensgrenze braucht eine Ergebnisquelle 
 $string['passscoreoutofrange'] = 'Die Bestehensgrenze muss im Bereich der Ergebnisquelle liegen, von {$a->lower} bis {$a->upper}.';
 $string['privacy:metadata:adaptivequiz_attempt:stopcode'] = 'Warum der Versuch endete, als Code.';
 $string['privacy:metadata:adaptivequiz_attempt:stopnoticeack'] = 'Wann die Person den Hinweis zum Ende des Versuchs bestätigt hat.';
+$string['resetattemptsbusy'] = 'Versuche behalten, weil eine Anfrage ihrer Teilnehmerin oder ihres Teilnehmers lief: {$a}. Führen Sie das Zurücksetzen erneut aus, um sie zu entfernen.';
 $string['restartattemptbtn'] = 'Neuen Versuch beginnen';
 $string['restartattemptconfirm'] = 'Ihr laufender Versuch wird beendet und so gewertet, wie er ist. Neuen Versuch beginnen?';
 $string['restartnotallowed'] = 'Ein weiterer Versuch ist nicht erlaubt; der laufende Versuch kann nur fortgesetzt werden.';
