@@ -1,5 +1,13 @@
 # Changelog – mod_adaptivequiz (ALiSe)
 
+## 2026120301 – Re-Audit vom 02.12.2026 (03.12.2026)
+
+- **#27 Löschen der Aktivität:** Nach dem Claim der Aktivität werden die Personen erneut gelesen. Hat eine Person nach
+  dem ersten Lesen gestartet und läuft ihre Phase noch, löscht die Löschung nichts (`attemptbusy`, erneut ausführbar).
+- **#27 Phasen:** Jede Phase einer Person (nächste Frage, Antwort, Abschluss, Fortsetzen) prüft nach ihrer Item-Sperre die
+  Aktivitätszeile geteilt (`lifecycle::admit()`). Läuft eine Löschung der Aktivität, wartet sie bis zu deren Commit -
+  auch in einer äußeren Transaktion - und endet mit `attemptlost`, bevor sie etwas schreibt.
+
 ## 2026120201 – #27 Lebenszyklus: Restbefunde des Re-Audits vom 01.12.2026 abends (02.12.2026)
 
 Vertrag: `doc/attempt-lifecycle.md` (überarbeitet). Datenbank: neues Feld `adaptivequiz_attempt.initfailed`.

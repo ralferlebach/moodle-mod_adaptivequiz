@@ -18,6 +18,12 @@ Gilt ab `mod_adaptivequiz` 2026120201 (v-3.0) und 2026120200 (ALiSe-v-1.2.0-lega
      - der Reset lässt die Versuche dieser Person stehen und meldet ihre Zahl (`resetattemptsbusy`);
      - Abbruch: `busy`.
    - Kein Pfad wartet auf eine Moodle-Sperre, während er eine Datenbank-Sperre dieses Vertrags hält.
+   - **Neu (02.12. abends, Re-Audit):** Das Löschen der Aktivität liest die Personen nach dem Claim der Aktivität noch
+     einmal. Wer nach dem ersten Lesen gestartet hat, wird ohne Warten versucht (Sperre mit Timeout 0); läuft seine Phase
+     noch, löscht die Löschung nichts (`attemptbusy`). Danach gibt sie die Personensperren frei – vor Callback und
+     Commit. Jede Phase einer Person prüft deshalb nach ihrer Item-Sperre die Zeile der Aktivität geteilt
+     (`lifecycle::admit()`): Sie wartet bis zum Commit einer laufenden Löschung, auch in einer äußeren Transaktion von
+     Moodle, und endet dann mit `attemptlost`, bevor sie etwas schreibt.
 2. **Die Zeile der Aktivität** (`adaptivequiz`), in einer Transaktion:
    - **geteilt** (`FOR SHARE` / `LOCK IN SHARE MODE`) für alles, was zu einem Versuch hinzufügt: den ersten Start und
      jedes Schreiben einer Usage;

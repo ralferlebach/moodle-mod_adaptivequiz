@@ -472,9 +472,10 @@ final class lifecycle_catmodel_test extends advanced_testcase {
     }
 
     /**
-     * Deleting the activity while a first start runs waits for the start and removes its attempt with the activity -
-     * nothing of the activity is left (DoD03, real processes). Without the exclusive hold the deletion read the
-     * attempts before the start had committed, and the attempt stayed without its activity.
+     * Deleting the activity while a first start runs (host #27): the deletion waits for the start's transaction, then
+     * finds the person's first request still running (re-audit 02.12.2026: people read again after the activity is
+     * held) and deletes nothing - a phase of that request could still write for the attempt. Run again once the
+     * request has ended, it leaves nothing. RED before: the deletion removed the attempt while the request ran on.
      */
     public function test_deleting_the_activity_during_a_first_start_leaves_nothing(): void {
         global $DB;
@@ -495,6 +496,15 @@ final class lifecycle_catmodel_test extends advanced_testcase {
                     // start commits.
                     $GLOBALS['lifecyclehandshake'] = $this->hold_until_waited();
                 };
+                lifecycle::simulate_fault(function (string $name): void {
+                    if ($name === 'phase:admitting') {
+                        // The first request goes on with a phase under the person's item lock.
+                        $this->signal('phase');
+                    } else if ($name === 'bind:lock') {
+                        // It binds once the deletion has ended.
+                        $this->wait_for('deleted');
+                    }
+                });
                 try {
                     $this->first_request($adaptivequiz, $user);
                     return ['started', $GLOBALS['lifecyclehandshake']];
@@ -504,15 +514,123 @@ final class lifecycle_catmodel_test extends advanced_testcase {
             }
             $this->wait_for('starting');
             $this->signal('deleting');
-            return adaptivequiz_delete_instance((int) $adaptivequiz->id);
+            lifecycle::simulate_fault(function (string $name): void {
+                if ($name === 'delete:claimed') {
+                    // The activity is held; the start has committed and its request goes on with its phase.
+                    $this->wait_for('phase');
+                }
+            });
+            try {
+                adaptivequiz_delete_instance((int) $adaptivequiz->id);
+                return 'deleted';
+            } catch (\moodle_exception $e) {
+                return $e->errorcode;
+            } finally {
+                $this->signal('deleted');
+            }
         });
 
         $this->assertArrayHasKey('ok', $answers[0], json_encode($answers));
         $this->assertNotSame('notseen', $answers[0]['ok'][1], 'The deletion did not wait for the start.');
-        $this->assertSame(['ok' => true], $answers[1], json_encode($answers));
+        $this->assertSame(['ok' => 'attemptbusy'], $answers[1], 'The deletion removed an attempt whose request ran on.');
+        $this->assertSame('started', $answers[0]['ok'][0], json_encode($answers));
+        $this->assertTrue($DB->record_exists('adaptivequiz', ['id' => $adaptivequiz->id]));
+        $this->assertSame(1, $DB->count_records('adaptivequiz_attempt', ['instance' => $adaptivequiz->id]));
+
+        // Run again once the request has ended: nothing left.
+        adaptivequiz_delete_instance((int) $adaptivequiz->id);
         $this->assertFalse($DB->record_exists('adaptivequiz', ['id' => $adaptivequiz->id]));
         $this->assertSame(0, $DB->count_records('adaptivequiz_attempt', ['instance' => $adaptivequiz->id]));
         $this->assertSame(['rows' => 0, 'usages' => 0, 'questionattempts' => 0, 'steps' => 0], $this->held($user->id));
+    }
+
+    /**
+     * Where a deletion of the activity runs: on its own (its transaction commits in adaptivequiz_delete_instance()) or
+     * inside an outer transaction of Moodle.
+     *
+     * @return array
+     */
+    public static function deletion_transactions(): array {
+        return ['own transaction' => [false], 'inside an outer transaction' => [true]];
+    }
+
+    /**
+     * A phase of a person whose attempt is removed with the activity does not start between the release of the people's
+     * locks and the commit of the deletion (host #27, re-audit 02.12.2026): it takes its item lock and then waits in
+     * lifecycle::admit() on the activity row until the deletion is visible - also when the deletion runs inside an
+     * outer transaction - and finds the activity gone before it writes anything. RED before: the locks were released
+     * before the CAT model's callback and the commit, and the phase ran on.
+     *
+     * @param bool $outer
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('deletion_transactions')]
+    public function test_a_phase_waits_until_the_deletion_is_visible(bool $outer): void {
+        global $DB;
+        $this->require_concurrent_processes();
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $adaptivequiz = $this->activity();
+        $user = $this->getDataGenerator()->create_user();
+        $attempt = $this->first_request($adaptivequiz, $user);
+        $row = $DB->get_record('adaptivequiz_attempt', ['userid' => $user->id], '*', MUST_EXIST);
+        $this->barriers();
+
+        $answers = $this->at_the_same_time(2, function (int $process) use ($adaptivequiz, $user, $attempt, $row, $outer) {
+            global $DB;
+            if ($process === 0) {
+                $this->setUser($user);
+                $this->wait_for('held');
+                lifecycle::simulate_fault(function (string $name): void {
+                    if ($name === 'phase:admitting') {
+                        $this->signal('locking');
+                    } else if ($name === 'phase:admitted') {
+                        $this->signal('locked');
+                    }
+                });
+                try {
+                    $result = cat_session::process_administered_item_result(
+                        (int) $row->uniqueid,
+                        $adaptivequiz,
+                        $attempt,
+                        $this->answer($attempt)
+                    );
+                    return $result->processed ? 'answered' : 'notprocessed';
+                } catch (\moodle_exception $e) {
+                    return $e->errorcode;
+                }
+            }
+            // The deletion, paused after it released the people's locks and before it is visible: the person's phase
+            // has its item lock and must not be admitted.
+            $observe = function (): bool {
+                $this->signal('held');
+                $this->wait_for('locking');
+                return !$this->wait_for('locked', 2);
+            };
+            $waited = null;
+            if ($outer) {
+                $transaction = $DB->start_delegated_transaction();
+                adaptivequiz_delete_instance((int) $adaptivequiz->id);
+                $waited = $observe();
+                $transaction->allow_commit();
+            } else {
+                lifecycle::simulate_fault(function (string $name) use (&$waited, $observe): void {
+                    if ($name === 'delete:held') {
+                        $waited = $observe();
+                    }
+                });
+                adaptivequiz_delete_instance((int) $adaptivequiz->id);
+            }
+            return ['waited' => $waited];
+        });
+
+        $this->assertArrayHasKey('ok', $answers[0], json_encode($answers));
+        $this->assertArrayHasKey('ok', $answers[1], json_encode($answers));
+        $this->assertTrue($answers[1]['ok']['waited'], 'The phase started before the deletion was visible.');
+        // After the deletion the answer finds its attempt gone: nothing is written for it.
+        $this->assertContains($answers[0]['ok'], ['attemptlost', 'notprocessed'], json_encode($answers));
+        $this->assertFalse($DB->record_exists('adaptivequiz', ['id' => $adaptivequiz->id]));
+        $this->assertSame(['rows' => 0, 'usages' => 0, 'questionattempts' => 0, 'steps' => 0], $this->held($user->id));
+        $this->assertSame(0, lifecycle::problems(lifecycle::inventory()));
     }
 
     /**

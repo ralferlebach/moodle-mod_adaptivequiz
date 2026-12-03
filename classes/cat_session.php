@@ -97,6 +97,7 @@ final class cat_session {
         }
 
         try {
+            lifecycle::admit((int) $adaptivequiz->id);
             return self::administer_next_item_locked($adaptivequiz, $attempt);
         } finally {
             $lock->release();
@@ -364,6 +365,7 @@ final class cat_session {
         }
 
         try {
+            lifecycle::admit((int) $adaptivequiz->id);
             return self::process_administered_item_result_locked($uniqueid, $adaptivequiz, $attempt, $qubahelper, $context);
         } finally {
             $lock->release();
@@ -525,6 +527,7 @@ final class cat_session {
             return false;
         }
         try {
+            lifecycle::admit((int) $adaptivequiz->id);
             return self::complete_attempt_locked($uniqueid, $adaptivequiz, $context, $userid, $standarderror, $message, $stopcode);
         } finally {
             $lock->release();
