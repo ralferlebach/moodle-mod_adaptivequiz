@@ -1,5 +1,12 @@
 # Changelog – mod_adaptivequiz (ALiSe)
 
+## 2026120301 – CI vom 03.12.2026 (03.12.2026)
+
+- **Löschen der Aktivität:** Das Bewertungsobjekt wird gelöscht, solange die Aktivität noch existiert. Bisher wurde zuerst
+  der Datensatz gelöscht; `grade_item::delete()` fand die Aktivität bei veraltetem Kurs-Cache nicht mehr und meldete
+  „The instance of this module does not exist“ (Adapter-CI, Moodle 5.1/MariaDB). Test:
+  `tests/delete_instance_grade_item_test.php`.
+
 ## 2026120300 – Re-Audit vom 02.12.2026 (03.12.2026)
 
 - **#27 Löschen der Aktivität:** Nach dem Claim der Aktivität werden die Personen erneut gelesen. Hat eine Person nach

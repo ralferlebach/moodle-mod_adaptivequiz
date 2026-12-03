@@ -423,11 +423,12 @@ function adaptivequiz_delete_instance_data(stdClass $adaptivequiz): void {
         $DB->delete_records('adaptivequiz_question', array('instance' => $id));
     }
 
+    // Delete the grade item while the activity still exists: grade_item::delete() looks up the activity's context and,
+    // with an outdated course cache, would no longer find it ("The instance of this module does not exist").
+    adaptivequiz_grade_item_delete($adaptivequiz);
+
     // Delete the quiz record itself.
     $DB->delete_records('adaptivequiz', array('id' => $id));
-
-    // Delete the grade item.
-    adaptivequiz_grade_item_delete($adaptivequiz);
 }
 
 /**
