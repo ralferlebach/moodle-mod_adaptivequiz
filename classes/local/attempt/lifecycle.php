@@ -228,6 +228,32 @@ final class lifecycle {
     }
 
     /**
+     * The start of a phase of a person, under their item lock (host #27, re-audit 02.12.2026): waits until a deletion of
+     * the activity that holds its row is visible, and fails with attemptlost when the activity is gone - before the
+     * phase writes anything (a CAT write, a counter, a grade).
+     *
+     * A deletion of the activity releases the people's locks once it holds the activity; it commits later, inside an
+     * outer transaction of Moodle perhaps much later. A phase that takes the item lock in between waits here, on the
+     * activity row, until that commit - a database lock, held exactly as long as the deletion's transaction. The
+     * shared lock is held for this check only (its own short transaction), or until the caller's transaction ends.
+     *
+     * @param int $instanceid
+     * @throws moodle_exception attemptlost when the activity is gone
+     */
+    public static function admit(int $instanceid): void {
+        global $DB;
+        self::step('phase:admitting');
+        $transaction = $DB->start_delegated_transaction();
+        try {
+            self::share_activity($instanceid);
+            $transaction->allow_commit();
+        } catch (\Throwable $e) {
+            $transaction->rollback($e);
+        }
+        self::step('phase:admitted');
+    }
+
+    /**
      * Releases locks of lock_person(), the last first.
      *
      * @param \core\lock\lock[] $locks

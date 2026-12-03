@@ -82,6 +82,7 @@ class cat_session {
         }
 
         try {
+            \mod_adaptivequiz\local\attempt\lifecycle::admit((int) $adaptivequiz->id);
             self::run_item_administration_locked($uniqueid, $adaptivequiz, $context, $adaptiveattempt);
         } finally {
             $lock->release();
@@ -523,6 +524,7 @@ class cat_session {
         }
 
         try {
+            \mod_adaptivequiz\local\attempt\lifecycle::admit((int) $adaptivequiz->id);
             return self::process_administered_item_result_locked(
                 $uniqueid,
                 $adaptivequiz,

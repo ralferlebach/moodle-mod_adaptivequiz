@@ -156,6 +156,7 @@ final class resume_actions {
             return false;
         }
         try {
+            lifecycle::admit((int) $adaptivequiz->id);
             return $action();
         } finally {
             $lock->release();

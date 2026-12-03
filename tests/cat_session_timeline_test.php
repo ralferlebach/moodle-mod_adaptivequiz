@@ -148,8 +148,10 @@ final class cat_session_timeline_test extends advanced_testcase {
         );
 
         $this->assertSame(
-            // The save holds the activity and the attempt (host #27): two lifecycle locks inside it.
-            ['answer_lock_wait', 'quba_load', 'quba_process', 'quba_save', 'lifecycle_lock', 'lifecycle_lock'],
+            // The phase is admitted on the activity after its item lock (host #27, re-audit 02.12.2026); the save holds
+            // the activity and the attempt: two lifecycle locks inside it.
+            ['answer_lock_wait', 'lifecycle_lock', 'quba_load', 'quba_process', 'quba_save', 'lifecycle_lock',
+                'lifecycle_lock'],
             array_column(request_timing::get_spans(), 'name')
         );
     }

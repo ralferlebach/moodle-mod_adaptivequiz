@@ -362,11 +362,18 @@ function adaptivequiz_delete_instance_data(stdClass $adaptivequiz): void {
 
     // Host #27: the requests of everyone with an attempt end first (lifecycle contract, point 1) - no CAT write, no
     // counter and no grade runs for an attempt while it is removed. Then the activity is held exclusively: no start and
-    // no write of a usage runs in it while it is deleted; those of people who started after this read wait and then
-    // find the activity gone. Busy beyond the lock timeout: nothing is deleted, the deletion can run again.
+    // no write of a usage runs in it while it is deleted. Busy beyond the lock timeout: nothing is deleted, the deletion
+    // can run again.
+    // Re-audit 02.12.2026: the people are read again once the activity is held - a person who started after the first
+    // read has an attempt now (a start commits before the claim returns) and a phase of theirs may still run. Their
+    // locks are tried without waiting (no Moodle lock is waited for under a database lock; their phase may wait for the
+    // activity row held here): busy, nothing is deleted. The people's locks are released once the activity is held: a
+    // phase that starts after it waits in lifecycle::admit() until the deletion is visible - also when an outer
+    // transaction of Moodle holds it - and finds the activity gone before it writes anything.
     $lifecycle = \mod_adaptivequiz\local\attempt\lifecycle::class;
     $people = array_map('intval', $DB->get_fieldset_select('adaptivequiz_attempt', 'DISTINCT userid', 'instance = ?', [$id]));
     sort($people);
+    $lifecycle::checkpoint('delete:people');
     $locks = [];
     try {
         foreach ($people as $userid) {
@@ -377,10 +384,21 @@ function adaptivequiz_delete_instance_data(stdClass $adaptivequiz): void {
             $locks = array_merge($locks, $personlocks);
         }
         $lifecycle::claim_activity((int) $id);
+        $lifecycle::checkpoint('delete:claimed');
+        $now = array_map('intval', $DB->get_fieldset_select('adaptivequiz_attempt', 'DISTINCT userid', 'instance = ?', [$id]));
+        $newcomers = array_diff($now, $people);
+        sort($newcomers);
+        foreach ($newcomers as $userid) {
+            $personlocks = $lifecycle::lock_person((int) $id, $userid, 0);
+            if ($personlocks === null) {
+                throw new moodle_exception('attemptbusy', 'adaptivequiz', '', null, 'lifecycle:busy:activity:' . (int) $id);
+            }
+            $locks = array_merge($locks, $personlocks);
+        }
     } finally {
-        // The exclusive hold on the activity lasts until the deletion commits; the person's locks are not needed after.
         $lifecycle::release($locks);
     }
+    $lifecycle::checkpoint('delete:held');
 
     // When a custom CAT model was set, wire up its callback for instance deletion (if exists).
     if (!empty($adaptivequiz->catmodel)) {
