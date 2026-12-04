@@ -217,9 +217,34 @@ jobs:
       # Erfolgsfall an den Stellen, die ein Szenario ueber "I save a screenshot named" selbst
       # markiert. Beides wird hochgeladen: ein gruener Lauf ohne Bild zeigt niemandem, was das
       # Feature tatsaechlich erzeugt hat.
+      # Am 04.12.2026 (Lauf 128005673141, 4.5 / PHP 8.3 / MariaDB) endete der PHP-Webserver von moodle-plugin-ci
+      # nach 295 Behat-Schritten; danach lief jede Anfrage in ERR_CONNECTION_REFUSED, und alle folgenden Szenarien
+      # fielen (die drei anderen Zellen: 59/59). moodle-plugin-ci startet den Server ohne Protokoll und ohne Neustart.
+      # Der Job startet Webserver und Selenium daher selbst (wie local_catquiz seit 15.11.2026): Der Server laeuft in
+      # einer Schleife, die ihn nach einem Ende sofort neu startet und das mit Exit-Code in ci-logs/php-server.log
+      # schreibt. Die automatische Wiederholung fehlgeschlagener Szenarien von moodle-plugin-ci holt die Szenarien
+      # nach, die in die Luecke fielen. Ein Neustart bleibt sichtbar (Schritt "Webserver nach dem Lauf").
+      - name: Webserver (mit Neustart und Protokoll) und Selenium starten
+        if: ${{ always() }}
+        run: |
+          mkdir -p ci-logs
+          docroot="$GITHUB_WORKSPACE/moodle"
+          [ -f "$docroot/public/version.php" ] && docroot="$docroot/public"
+          cd "$GITHUB_WORKSPACE/moodle"
+          nohup bash -c 'while true; do php -S localhost:8000 -t "$1"; rc=$?; echo "$(date -u +%FT%TZ) php -S exited with code $rc, restarting"; sleep 1; done' \
+              _ "$docroot" > "$GITHUB_WORKSPACE/ci-logs/php-server.log" 2>&1 &
+          echo $! > "$GITHUB_WORKSPACE/ci-logs/php-server.pid"
+          docker run -d --rm --name=selenium --network=host --shm-size=2g \
+              -v "$GITHUB_WORKSPACE/moodle:$GITHUB_WORKSPACE/moodle" selenium/standalone-chrome:4
+          for i in $(seq 1 60); do curl -fs http://localhost:4444/status > /dev/null && break; sleep 2; done
+          # Nur die Verbindung zaehlt (kein -f): eine Fehlerseite der Site heisst, dass der Server laeuft.
+          for i in $(seq 1 30); do curl -s -o /dev/null http://localhost:8000/ && break; sleep 1; done
+          curl -s -o /dev/null http://localhost:8000/ || echo "::warning::Der Webserver antwortet noch nicht."
+
       - name: Behat
         if: ${{ always() }}
         env:
+          MOODLE_START_BEHAT_SERVERS: 'NO'
           # local_catquiz #176: every scenario of the run records itself here (tests/behat/behat_mod_adaptivequiz_evidence.php).
           ADAPTIVEQUIZ_BEHAT_EXECUTED: ${{ github.workspace }}/ci-logs/behat-executed.jsonl
         run: |
@@ -248,6 +273,26 @@ jobs:
           --features-dir plugin/tests/behat --tag @mod_adaptivequiz
           --behat-executed ci-logs/behat-executed.jsonl
           --out ci-logs/evidence-behat
+
+      - name: Webserver nach dem Lauf
+        if: ${{ always() }}
+        run: |
+          restarts=$(grep -c "php -S exited with code" ci-logs/php-server.log 2>/dev/null || true)
+          if [ "${restarts:-0}" -gt 0 ]; then
+            echo "::warning::Der PHP-Webserver endete waehrend des Behat-Laufs ${restarts}-mal und wurde neu gestartet."
+            grep -B5 "php -S exited with code" ci-logs/php-server.log | tail -n 40
+            sudo dmesg 2>/dev/null | grep -iE "oom|killed process|segfault" | tail -n 10 || true
+          else
+            echo "Der Webserver lief ohne Unterbrechung durch den ganzen Lauf."
+          fi
+          # Erst die Schleife, dann ihr Server - sonst startet die Schleife ihn neu.
+          loop=$(cat ci-logs/php-server.pid 2>/dev/null || true)
+          if [ -n "$loop" ]; then
+            servers=$(pgrep -P "$loop" || true)
+            kill "$loop" 2>/dev/null || true
+            [ -n "$servers" ] && kill $servers 2>/dev/null || true
+          fi
+          docker stop selenium > /dev/null 2>&1 || true
 
       - name: Upload evidence
         if: ${{ always() }}
