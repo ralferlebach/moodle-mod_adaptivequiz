@@ -280,9 +280,10 @@ Typ, Anzahl, DB-Zeit und Callsite.
 - Der Zuwachs liegt fast ganz in einer Anweisung: `FETCH` des Cursors der Usage in `question/engine/datalib.php`, also
   im Kern.
 - Host-eigene Anweisungen bleiben unter 1 ms.
-- Zeilen und Bytes je Anweisung erfasst das Query-Log nicht.
+- Zeilen je Anweisung erfasst das Query-Log nicht.
 
-**Zeilen und Bytes je Fingerprint (#29 AK01, Nacharbeitsauftrag 04.12.2026):** Wo die Test-Datenbank
+**Zeilen, Blockzugriffe und WAL je Fingerprint (#29 AK01, Nacharbeitsauftrag 04.12.2026; Formulierung korrigiert im
+konsolidierten Auftrag vom 04.12.):** Wo die Test-Datenbank
 `pg_stat_statements` hat (PostgreSQL), liest die SQL-Spur deren Zähler vor und nach dem Request. Gemessen auf dem
 lokalen Test-Cluster PostgreSQL 16: v-3.0 auf 5.1, Legacy auf 4.5, Fixture 1/100/625 Slots. Alle Fingerprints sind
 zugeordnet (v-3.0 17 + 14, Legacy 21 + 24). Nicht zugeordnet bleiben nur `SAVEPOINT`/`RELEASE` des Treibers, ohne
@@ -305,9 +306,12 @@ Zeilen und ohne WAL.
   - bei 625 Slots 625 Zeilen, 14 Blöcke, 0,43 ms.
   - Sie ist fachlich nötig (gespielte Fragen ausschließen) und kein N+1. Einen Refactor gibt es deshalb nicht.
   - v-3.0 kommt in dieser Fixture nicht auf diesen Pfad.
-- MariaDB: `performance_schema` ist auf der Test-Site aus. Selbst eingeschaltet, hätte es Zeilen je Digest, aber keine
-  Bytes. Die Zuordnung gilt für PostgreSQL. Die Fingerprints und Zahlen der Anweisungen sind auf beiden Datenbanken
-  dieselben (SQL-Spur 03.12.).
+- **Keine Resultset-Bytes.** `pg_stat_statements` zählt Zeilen, Blockzugriffe (8 KiB) und WAL-Bytes, nicht die Bytes
+  der gelieferten Ergebnismengen. Blöcke und WAL sind deshalb kein Maß für übertragene Daten; die Tabelle nennt keine
+  Resultset-Bytes.
+- **MariaDB ist nicht gemessen.** Auf der Test-Site ist `performance_schema` aus; Zeilen, Blöcke und WAL gibt es dort
+  nicht. Die Werte oben gelten nur für PostgreSQL. Gleich auf beiden Datenbanken sind nur die Fingerprints und die
+  Zahl der Anweisungen (SQL-Spur 03.12.). Ob PostgreSQL als Nachweis für beide gilt, entscheidet der Betreiber.
 - Rohdaten: `nachweise/29/slot-profile-*.json` (je Fingerprint `pgss`: `calls`, `rows`, `blockshit`, `blocksread`,
   `blocksdirtied`, `blockswritten`, `walbytes`).
 

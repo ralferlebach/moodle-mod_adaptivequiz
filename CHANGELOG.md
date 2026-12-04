@@ -2,6 +2,10 @@
 
 ## 2026120402 – Nacharbeitsauftrag vom 04.12.2026 (04.12.2026)
 
+- **#29 AK01, Formulierung (konsolidierter Nacharbeitsauftrag 04.12.2026, ohne Versionsänderung):** Doku und
+  Kommentare der SQL-Spur sprachen von „Zeilen und Bytes je Fingerprint“. `pg_stat_statements` liefert Zeilen,
+  Blockzugriffe und WAL-Bytes, keine Resultset-Bytes. Das steht jetzt so in `doc/attempt-lifecycle.md` und
+  `slot_scaling_test`; MariaDB ist ausdrücklich als nicht gemessen ausgewiesen. Keine Code- und keine Messänderung.
 - **CI, Behat-Webserver (Lauf 128005673141, 04.12.2026):** In der Zelle 4.5 / PHP 8.3 / MariaDB endete der
   PHP-Webserver von moodle-plugin-ci nach 295 Behat-Schritten. Danach liefen alle Anfragen in `ERR_CONNECTION_REFUSED`,
   und 44 Szenarien fielen; die drei anderen Zellen waren mit 59/59 grün.
