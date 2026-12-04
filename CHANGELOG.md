@@ -1,5 +1,14 @@
 # Changelog – mod_adaptivequiz (ALiSe)
 
+## 2026120402 – Nacharbeitsauftrag vom 04.12.2026 (04.12.2026)
+
+- **#29 AK01, Zeilen und Bytes je Anweisung:** Die SQL-Spur von `tests/local/catmodel/slot_scaling_test.php` (mit `MOD_ADAPTIVEQUIZ_SQLLOG=1`) liest
+  zusätzlich `pg_stat_statements`, wo die Test-Datenbank sie hat. Die Zähler werden vor und nach dem gemessenen
+  Request gelesen. Je Fingerprint kommen `rows`, Shared-Blöcke (Treffer, gelesen, verändert, geschrieben, je 8 KiB) und
+  die geschriebenen WAL-Bytes dazu, zugeordnet über die normierte Gestalt des Textes. Es wird nur gelesen: kein Reset,
+  keine Rechte, kein Eingriff in den Kern. Ohne `pg_stat_statements` bleibt alles wie bisher.
+- Keine Änderung an der Laufzeit des Hosts.
+
 ## 2026120401 – Nacharbeitsauftrag vom 03.12.2026 (04.12.2026)
 
 - **#27 DoD04:** Löschreihenfolge im Lifecycle-Vertrag (`doc/attempt-lifecycle.md`); `delete_instance_grade_item_test` in

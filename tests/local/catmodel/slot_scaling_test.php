@@ -152,14 +152,59 @@ final class slot_scaling_test extends advanced_testcase {
             return null;
         }
         $from = (int) $DB->get_field_sql('SELECT MAX(id) FROM {log_queries}');
+        $this->pgss = $this->pgss_snapshot();
         $this->sql_log(true);
         return $from;
+    }
+
+    /** @var array|null pg_stat_statements before the measured request, null without it (#29 AK01 rows/bytes) */
+    private ?array $pgss = null;
+
+    /**
+     * #29 AK01 (Nacharbeitsauftrag 04.12.2026): rows and bytes per statement are not in Moodle's query log; where the
+     * test database has pg_stat_statements (PostgreSQL, loaded by the server), its counters are read before and after
+     * the request and the difference is kept - per statement: rows, shared blocks hit/read/dirtied/written (8 KiB) and
+     * the WAL bytes written. Read only; nothing is reset and no right is needed beyond reading one's own statements.
+     *
+     * @return array|null queryid => counters, null when the statistics are not there
+     */
+    private function pgss_snapshot(): ?array {
+        global $DB;
+        if ($DB->get_dbfamily() !== 'postgres') {
+            return null;
+        }
+        $exists = $DB->get_field_sql("SELECT COUNT(1) FROM pg_extension WHERE extname = 'pg_stat_statements'");
+        if (!$exists) {
+            return null;
+        }
+        $rows = $DB->get_records_sql(
+            "SELECT queryid::text AS id, query, calls, rows, shared_blks_hit AS hit, shared_blks_read AS readblks,
+                    shared_blks_dirtied AS dirtied, shared_blks_written AS written, wal_bytes AS walbytes
+               FROM pg_stat_statements
+              WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+                AND userid = (SELECT oid FROM pg_roles WHERE rolname = current_user)"
+        );
+        return array_map(fn($row) => (array) $row, $rows);
+    }
+
+    /**
+     * The statement text of the query log and of pg_stat_statements, made comparable: prefix, placeholders, literals.
+     *
+     * @param string $sql
+     * @return string
+     */
+    private static function sql_shape(string $sql): string {
+        global $CFG;
+        $sql = str_replace($CFG->prefix, '', $sql);
+        $sql = preg_replace("~'(?:[^']|'')*'~", '?', $sql);
+        $sql = preg_replace('~\\$\\d+|\\b\\d+\\b|:\\w+~', '?', $sql);
+        return strtolower(trim(preg_replace('~\\s+~', ' ', $sql)));
     }
 
     /**
      * The statements of the request by fingerprint: the text with numbers and the table prefix normalised, its type, how
      * often, the time in the database and where the host called it (the first frame outside the DML layer). Rows and
-     * bytes are not in the query log.
+     * bytes are not in the query log; with pg_stat_statements they come from there (pgss).
      *
      * @param string $request
      * @param int|null $from
@@ -187,7 +232,39 @@ final class slot_scaling_test extends advanced_testcase {
                 'sql' => substr($sql, 0, 160)];
             $out[$key]['count']++;
             $out[$key]['ms'] = round($out[$key]['ms'] + 1000 * (float) $row->exectime, 3);
+            $out[$key]['shape'] = self::sql_shape((string) $row->sqltext);
         }
+        // Rows and bytes per statement from pg_stat_statements, joined by the shape of the text (#29 AK01).
+        $after = $this->pgss !== null ? $this->pgss_snapshot() : null;
+        if ($after !== null) {
+            $byshape = [];
+            foreach ($after as $id => $now) {
+                $was = $this->pgss[$id] ?? ['calls' => 0, 'rows' => 0, 'hit' => 0, 'readblks' => 0, 'dirtied' => 0,
+                    'written' => 0, 'walbytes' => 0];
+                $calls = (int) $now['calls'] - (int) $was['calls'];
+                if ($calls <= 0 || preg_match('~pg_stat_statements|log_queries|pg_extension~i', (string) $now['query'])) {
+                    continue;
+                }
+                $shape = self::sql_shape((string) $now['query']);
+                $byshape[$shape] = $byshape[$shape] ?? ['calls' => 0, 'rows' => 0, 'blockshit' => 0, 'blocksread' => 0,
+                    'blocksdirtied' => 0, 'blockswritten' => 0, 'walbytes' => 0];
+                $byshape[$shape]['calls'] += $calls;
+                $byshape[$shape]['rows'] += (int) $now['rows'] - (int) $was['rows'];
+                $byshape[$shape]['blockshit'] += (int) $now['hit'] - (int) $was['hit'];
+                $byshape[$shape]['blocksread'] += (int) $now['readblks'] - (int) $was['readblks'];
+                $byshape[$shape]['blocksdirtied'] += (int) $now['dirtied'] - (int) $was['dirtied'];
+                $byshape[$shape]['blockswritten'] += (int) $now['written'] - (int) $was['written'];
+                $byshape[$shape]['walbytes'] += (int) $now['walbytes'] - (int) $was['walbytes'];
+            }
+            foreach ($out as $key => $entry) {
+                $out[$key]['pgss'] = $byshape[$entry['shape']] ?? null;
+                unset($byshape[$entry['shape']]);
+            }
+            if ($byshape) {
+                $out['unmatched'] = $byshape;
+            }
+        }
+        $this->pgss = null;
         return ["$request:sql" => $out];
     }
 

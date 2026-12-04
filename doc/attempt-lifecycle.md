@@ -282,6 +282,35 @@ Typ, Anzahl, DB-Zeit und Callsite.
 - Host-eigene Anweisungen bleiben unter 1 ms.
 - Zeilen und Bytes je Anweisung erfasst das Query-Log nicht.
 
+**Zeilen und Bytes je Fingerprint (#29 AK01, Nacharbeitsauftrag 04.12.2026):** Wo die Test-Datenbank
+`pg_stat_statements` hat (PostgreSQL), liest die SQL-Spur deren Zähler vor und nach dem Request. Gemessen auf dem
+lokalen Test-Cluster PostgreSQL 16: v-3.0 auf 5.1, Legacy auf 4.5, Fixture 1/100/625 Slots. Alle Fingerprints sind
+zugeordnet (v-3.0 17 + 14, Legacy 21 + 24). Nicht zugeordnet bleiben nur `SAVEPOINT`/`RELEASE` des Treibers, ohne
+Zeilen und ohne WAL.
+
+| Linie, Request | Zeilen 1 / 100 / 625 Slots | davon `FETCH` der Usage (Kern) | Host-eigene Zeilen | Blöcke Treffer (8 KiB) | WAL-Bytes |
+|---|---|---|---|---|---|
+| v-3.0 Antwort | 18 / 414 / 2.514 | 6 / 402 / 2.502 | 9 / 9 / 9 | 76 / 760 / 6.970 | 1.796 / 1.517 / 1.630 |
+| v-3.0 nächste Frage | 15 / 411 / 2.511 | 5 / 401 / 2.501 | 8 / 8 / 8 | 47 / 744 / 6.949 | 894 / 894 / 894 |
+| Legacy Antwort | 27 / 423 / 2.523 | 6 / 402 / 2.502 | 11 / 11 / 11 | 93 / 774 / 6.983 | 1.796 / 1.525 / 1.646 |
+| Legacy nächste Frage | 157 / 631 / 3.152 | 5 / 401 / 2.501 | 141 / 219 / 640 | 1.289 / 1.861 / 9.183 | 894 / 894 / 894 |
+
+- Gelesen werden etwa 4 Zeilen je Slot, alle im `FETCH` der Usage im Kern. Das ist das Laden der Usage, das jede Antwort
+  und jede nächste Frage braucht.
+- Die WAL-Bytes je Request bleiben konstant (Schreiben von Schritt und Daten). Es werden keine Blöcke von der Platte
+  gelesen (Cache warm).
+- Auf Legacy wachsen beim erneuten Fragen nach einem Duplikat die Host-eigenen Zeilen. Ursache ist
+  `attempt::get_all_questions_in_attempt()`, die Ausschlussliste des eingebauten Algorithmus:
+  - eine Anweisung, eine Zeile je Slot (`id`, `questionid`);
+  - bei 625 Slots 625 Zeilen, 14 Blöcke, 0,43 ms.
+  - Sie ist fachlich nötig (gespielte Fragen ausschließen) und kein N+1. Einen Refactor gibt es deshalb nicht.
+  - v-3.0 kommt in dieser Fixture nicht auf diesen Pfad.
+- MariaDB: `performance_schema` ist auf der Test-Site aus. Selbst eingeschaltet, hätte es Zeilen je Digest, aber keine
+  Bytes. Die Zuordnung gilt für PostgreSQL. Die Fingerprints und Zahlen der Anweisungen sind auf beiden Datenbanken
+  dieselben (SQL-Spur 03.12.).
+- Rohdaten: `nachweise/29/slot-profile-*.json` (je Fingerprint `pgss`: `calls`, `rows`, `blockshit`, `blocksread`,
+  `blocksdirtied`, `blockswritten`, `walbytes`).
+
 Aufbau der Langlauf-Fixture (nicht gemessen):
 
 - Fragen-Definitionen werden in einem Zug geladen.
