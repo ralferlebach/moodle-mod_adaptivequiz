@@ -147,14 +147,16 @@ final class slot_scaling_test extends advanced_testcase {
         return $from;
     }
 
-    /** @var array|null pg_stat_statements before the measured request, null without it (#29 AK01 rows/bytes) */
+    /** @var array|null pg_stat_statements before the measured request, null without it (#29 AK01 rows, blocks, WAL) */
     private ?array $pgss = null;
 
     /**
-     * #29 AK01 (Nacharbeitsauftrag 04.12.2026): rows and bytes per statement are not in Moodle's query log; where the
+     * #29 AK01 (Nacharbeitsauftrag 04.12.2026): rows per statement are not in Moodle's query log; where the
      * test database has pg_stat_statements (PostgreSQL, loaded by the server), its counters are read before and after
      * the request and the difference is kept - per statement: rows, shared blocks hit/read/dirtied/written (8 KiB) and
-     * the WAL bytes written. Read only; nothing is reset and no right is needed beyond reading one's own statements.
+     * the WAL bytes written. Not the bytes of the result sets: pg_stat_statements does not count them (konsolidierter
+     * Nacharbeitsauftrag 04.12.2026). Read only; nothing is reset and no right is needed beyond reading one's own
+     * statements.
      *
      * @return array|null queryid => counters, null when the statistics are not there
      */
@@ -193,8 +195,8 @@ final class slot_scaling_test extends advanced_testcase {
 
     /**
      * The statements of the request by fingerprint: the text with numbers and the table prefix normalised, its type, how
-     * often, the time in the database and where the host called it (the first frame outside the DML layer). Rows and
-     * bytes are not in the query log; with pg_stat_statements they come from there (pgss).
+     * often, the time in the database and where the host called it (the first frame outside the DML layer). Rows, blocks
+     * and WAL are not in the query log; with pg_stat_statements they come from there (pgss) - result set bytes do not.
      *
      * @param string $request
      * @param int|null $from
@@ -224,7 +226,7 @@ final class slot_scaling_test extends advanced_testcase {
             $out[$key]['ms'] = round($out[$key]['ms'] + 1000 * (float) $row->exectime, 3);
             $out[$key]['shape'] = self::sql_shape((string) $row->sqltext);
         }
-        // Rows and bytes per statement from pg_stat_statements, joined by the shape of the text (#29 AK01).
+        // Rows, blocks and WAL per statement from pg_stat_statements, joined by the shape of the text (#29 AK01).
         $after = $this->pgss !== null ? $this->pgss_snapshot() : null;
         if ($after !== null) {
             $byshape = [];
