@@ -18,6 +18,7 @@ attempt_creation_lock_test           # #17
 question_pluginfile_test             # #16, #168
 max_slots_test                       # #17 lock wait
 lifecycle_generation_test            # #27 reset and deletion by the attempts read
+delete_instance_grade_item_test      # #27 grade item deleted while the activity exists (CI 03.12.2026)
 page_binding_test                    # #27 AK01 no question form for a lost attempt
 lifecycle_test                >=17   # #27 abort (positive criterion, owner/generation), adopt_usage, inventory, busy (01.12. evening)
 lifecycle_start_test          >=21   # #27 faults per step, answer phase vs. reset/deletion, counters, render under lock, races
