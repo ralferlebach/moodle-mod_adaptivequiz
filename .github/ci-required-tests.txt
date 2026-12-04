@@ -22,6 +22,6 @@ delete_instance_grade_item_test      # #27 grade item deleted while the activity
 page_binding_test                    # #27 AK01 no question form for a lost attempt
 lifecycle_test                >=17   # #27 abort (positive criterion, owner/generation), adopt_usage, inventory, busy (01.12. evening)
 lifecycle_start_test          >=21   # #27 faults per step, answer phase vs. reset/deletion, counters, render under lock, races
-slot_scaling_test             >=1    # #29 SQL per phase at 1/100/625 slots, usage loaded once per request
+slot_scaling_test::test_the_sql_of_a_request_does_not_grow_with_the_slots  # #29 SQL per phase at 1/100/625 slots, usage loaded once per request; the 10,000-slot profile in the same class is a long run, skipped without MOD_ADAPTIVEQUIZ_SLOTPROFILE
 request_timing_sql_test       >=1    # #29 SQL counted per span
 process_response_test         >=10   # #29 golden finish_all vs process_response, five question types, cost to 2500 slots (02.12.)
