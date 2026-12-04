@@ -1,5 +1,14 @@
 # Changelog – mod_adaptivequiz (ALiSe)
 
+## 2026120401 – Nacharbeitsauftrag vom 03.12.2026 (04.12.2026)
+
+- **#27 DoD04:** Löschreihenfolge im Lifecycle-Vertrag (`doc/attempt-lifecycle.md`); `delete_instance_grade_item_test` in
+  der CI-Pflichtliste.
+- **#29 DoD01/AK05:** `slot_scaling_test::test_the_memory_of_a_request_up_to_10000_slots` – Speicherprofil einer Anfrage
+  bei 1/100/625/2.500/10.000 Slots (Langlauf, nur mit `MOD_ADAPTIVEQUIZ_SLOTPROFILE=1`).
+- **#29 AK01:** SQL-Spur der gemessenen Requests über Moodles Query-Log (`MOD_ADAPTIVEQUIZ_SQLLOG=1`): je Fingerprint
+  Typ, Anzahl, DB-Zeit, Callsite. Keine Laufzeitänderung des Hosts.
+
 ## 2026120302 – CI vom 03.12.2026 (03.12.2026)
 
 - **Löschen der Aktivität:** Das Bewertungsobjekt wird gelöscht, solange die Aktivität noch existiert. Bisher wurde zuerst

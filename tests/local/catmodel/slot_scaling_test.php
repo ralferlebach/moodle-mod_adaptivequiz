@@ -75,7 +75,7 @@ final class slot_scaling_test extends advanced_testcase {
         $modgenerator = $generator->get_plugin_generator('mod_adaptivequiz');
         $adaptivequiz = $modgenerator->create_instance([
             'course' => $course->id, 'startinglevel' => 5, 'lowestlevel' => 1, 'highestlevel' => 10,
-            'minimumquestions' => 1, 'maximumquestions' => 1000, 'catmodel' => 'testcatmodel',
+            'minimumquestions' => 1, 'maximumquestions' => 20000, 'catmodel' => 'testcatmodel',
         ]);
         $modgenerator->create_link_with_question_bank(['adaptivequizid' => $adaptivequiz->id, 'qbankid' => $qbank->id]);
         $adaptivequiz->context = context_module::instance($adaptivequiz->cmid);
@@ -107,6 +107,7 @@ final class slot_scaling_test extends advanced_testcase {
 
         // The answer to the question on the screen, as its own request.
         request_timing::reset_request();
+        $sqlfrom = $this->sql_log_start();
         $answering = new attempt($adaptivequiz, $user->id);
         $slot = $slots;
         cat_session::process_administered_item_result(
@@ -121,9 +122,11 @@ final class slot_scaling_test extends advanced_testcase {
             )
         );
         $phases += $this->phases('answer', request_timing::get_spans());
+        $phases += $this->sql_log_end('answer', $sqlfrom);
 
         // The next item, as its own request.
         request_timing::reset_request();
+        $sqlfrom = $this->sql_log_start();
         $next = new attempt($adaptivequiz, $user->id);
         $next->set_level(5);
         $next->get_attempt();
@@ -132,8 +135,73 @@ final class slot_scaling_test extends advanced_testcase {
         // The fixture names the same question each time: the host asks again and administers it as a duplicate.
         $this->resetDebugging();
         $phases += $this->phases('next', request_timing::get_spans());
+        $phases += $this->sql_log_end('next', $sqlfrom);
         $this->assertCount($slots + 1, $DB->get_records('question_attempts', ['questionusageid' => $row->uniqueid]));
         return $phases;
+    }
+
+    /**
+     * #29 AK01 (Nacharbeitsauftrag 03.12.2026): with MOD_ADAPTIVEQUIZ_SQLLOG=1 the statements of a measured request are
+     * logged by Moodle's own query log (dboptions logall: text, type, time, backtrace) - off otherwise, as in operation.
+     *
+     * @return int|null the last id of the query log before the request; null when not logging
+     */
+    private function sql_log_start(): ?int {
+        global $DB;
+        if (!getenv('MOD_ADAPTIVEQUIZ_SQLLOG')) {
+            return null;
+        }
+        $from = (int) $DB->get_field_sql('SELECT MAX(id) FROM {log_queries}');
+        $this->sql_log(true);
+        return $from;
+    }
+
+    /**
+     * The statements of the request by fingerprint: the text with numbers and the table prefix normalised, its type, how
+     * often, the time in the database and where the host called it (the first frame outside the DML layer). Rows and
+     * bytes are not in the query log.
+     *
+     * @param string $request
+     * @param int|null $from
+     * @return array ["$request:sql" => fingerprint => [type, count, ms, callsite]]
+     */
+    private function sql_log_end(string $request, ?int $from): array {
+        global $DB, $CFG;
+        if ($from === null) {
+            return [];
+        }
+        $this->sql_log(false);
+        $out = [];
+        foreach ($DB->get_records_select('log_queries', 'id > ?', [$from], 'id') as $row) {
+            $sql = preg_replace('~\\s+~', ' ', str_replace($CFG->prefix, '', (string) $row->sqltext));
+            $sql = trim(preg_replace('~\\b\\d+\\b~', 'N', $sql));
+            $callsite = '';
+            foreach (explode("\n", (string) $row->backtrace) as $frame) {
+                if ($frame !== '' && !preg_match('~lib/dml/|lib/ddl/|query_log|format_backtrace~', $frame)) {
+                    $callsite = trim(strip_tags($frame));
+                    break;
+                }
+            }
+            $key = substr(sha1($sql), 0, 12);
+            $out[$key] = $out[$key] ?? ['type' => (int) $row->qtype, 'count' => 0, 'ms' => 0.0, 'callsite' => $callsite,
+                'sql' => substr($sql, 0, 160)];
+            $out[$key]['count']++;
+            $out[$key]['ms'] = round($out[$key]['ms'] + 1000 * (float) $row->exectime, 3);
+        }
+        return ["$request:sql" => $out];
+    }
+
+    /**
+     * Switches Moodle's query log for every statement on or off for this connection.
+     *
+     * @param bool $on
+     */
+    private function sql_log(bool $on): void {
+        global $DB;
+        $property = new \ReflectionProperty(\moodle_database::class, 'dboptions');
+        $options = $property->getValue($DB);
+        $options['logall'] = $on;
+        $property->setValue($DB, $options);
     }
 
     /**
@@ -186,8 +254,72 @@ final class slot_scaling_test extends advanced_testcase {
             $this->assertSame(1, $phases['answer:quba_load']['count'], "$slots slots: the answer loads the usage once.");
             $this->assertSame(1, $phases['next:quba_load']['count'], "$slots slots: the next item loads the usage once.");
         }
-        $sql = fn(array $phases) => array_map(fn($phase) => [$phase['count'], $phase['dbreads'], $phase['dbwrites']], $phases);
+        $sql = fn(array $phases) => array_map(
+            fn($phase) => [$phase['count'], $phase['dbreads'], $phase['dbwrites']],
+            array_filter($phases, fn($key) => !str_ends_with($key, ':sql'), ARRAY_FILTER_USE_KEY)
+        );
         $this->assertSame($sql($profiles[1]), $sql($profiles[100]), json_encode([$profiles[1], $profiles[100]]));
         $this->assertSame($sql($profiles[1]), $sql($profiles[625]), json_encode([$profiles[1], $profiles[625]]));
+    }
+
+    /**
+     * #29 DoD01/AK05 (Nacharbeitsauftrag 03.12.2026): the memory profile of a request up to 10,000 slots - a long run,
+     * only with MOD_ADAPTIVEQUIZ_SLOTPROFILE=1 (no costly benchmark in every push). At 1, 100, 625, 2,500 and 10,000
+     * slots: the SQL of every phase stays that of one slot, and of the memory only the load of the usage grows with the
+     * slots (the question engine's rows: a required core cost). A phase of the host that grows with the slots would be
+     * a materialisation of its own. Peaks and RSS are written to MOD_ADAPTIVEQUIZ_PROFILE_DIR.
+     */
+    public function test_the_memory_of_a_request_up_to_10000_slots(): void {
+        global $DB;
+        if (!getenv('MOD_ADAPTIVEQUIZ_SLOTPROFILE')) {
+            $this->markTestSkipped('Long run: set MOD_ADAPTIVEQUIZ_SLOTPROFILE=1.');
+        }
+        $this->resetAfterTest();
+        foreach (
+            ['question_usages', 'question_attempts', 'question_attempt_steps', 'question_attempt_step_data',
+                'adaptivequiz_attempt'] as $table
+        ) {
+            $DB->get_columns($table);
+        }
+        $profiles = [];
+        foreach ([1, 100, 625, 2500, 10000] as $slots) {
+            gc_collect_cycles();
+            $profiles[$slots] = $this->profile($slots);
+            $profiles[$slots]['process'] = ['peakkb' => intdiv(memory_get_peak_usage(true), 1024), 'rsskb' => $this->rss()];
+        }
+        $dir = getenv('MOD_ADAPTIVEQUIZ_PROFILE_DIR');
+        if ($dir && is_dir($dir)) {
+            file_put_contents("$dir/slot-memory-profile-v-3.0.json", json_encode($profiles, JSON_PRETTY_PRINT));
+        }
+
+        $sql = fn(array $phases) => array_map(
+            fn($phase) => [$phase['count'], $phase['dbreads'], $phase['dbwrites']],
+            array_filter($phases, fn($key) => $key !== 'process' && !str_ends_with($key, ':sql'), ARRAY_FILTER_USE_KEY)
+        );
+        foreach ([100, 625, 2500, 10000] as $slots) {
+            $this->assertSame($sql($profiles[1]), $sql($profiles[$slots]), "SQL at $slots slots");
+        }
+        // Only the load of the usage may grow with the slots; every other phase of the host stays within 1 MB of its
+        // value at one slot.
+        foreach ($profiles[10000] as $phase => $values) {
+            if ($phase === 'process' || str_ends_with($phase, ':quba_load') || str_ends_with($phase, ':sql')) {
+                continue;
+            }
+            $this->assertLessThanOrEqual(
+                ($profiles[1][$phase]['peakgrewkb'] ?? 0) + 1024,
+                $values['peakgrewkb'],
+                "$phase grows with the slots: " . json_encode([$profiles[1][$phase] ?? null, $values])
+            );
+        }
+    }
+
+    /**
+     * The resident memory of this process.
+     *
+     * @return int|null kB
+     */
+    private function rss(): ?int {
+        $status = @file_get_contents('/proc/self/status');
+        return $status && preg_match('~^VmRSS:\s+(\d+)~m', $status, $m) ? (int) $m[1] : null;
     }
 }

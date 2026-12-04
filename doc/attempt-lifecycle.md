@@ -108,6 +108,9 @@ Ein danach gestarteter Versuch gehört zu keiner gelesenen Generation und bleibt
 **Löschen der Aktivität:** zuerst die Moodle-Sperren aller Personen mit Versuchen, dann die Aktivität exklusiv; danach
 ist ein Lesen der Versuche vollständig. Starts, die gewartet haben, finden die Aktivität danach nicht mehr
 (`attemptlost`). Ist eine Person beschäftigt, wird nichts gelöscht (`attemptbusy`); das Löschen kann erneut laufen.
+Am Ende löscht es zuerst das Bewertungsobjekt, solange die Aktivität noch existiert, dann ihren Datensatz (03.12.). Umgekehrt
+fand `grade_item::delete()` die Aktivität bei veraltetem Kurs-Cache nicht mehr und meldete „The instance of this module
+does not exist“ (Adapter-CI, Wiederholung nach `attemptbusy`). Test: `delete_instance_grade_item_test`.
 
 **Löschen eines Versuchs** (`delattempt.php`): Moodle-Sperren der Person, dann Aktivität geteilt, Zeile exklusiv;
 gelöscht wird die Zeile, wie sie jetzt ist. Ist sie schon weg (Reset, zweiter Klick), passiert nichts.
@@ -169,6 +172,7 @@ Repariert wird nichts.
 | `tests/local/catmodel/lifecycle_catmodel_test.php` | v-3.0 (Test-CAT-Modell) | Start gebunden, CAT-Modell einmal; ein scheiterndes CAT-Modell hinterlässt nichts und bekommt den Abbruch-Callback; Fault-Injection vor jedem Start-Schritt, jedem Schritt der ersten Bindung und jedem Schreib-Schritt (`lock`, `found`, `write`, `commit`); Antwort nach Reset schreibt nichts; Versuch ohne Usage wird mit der ersten Frage gebunden; echte Prozesse: Reset bzw. Löschen während eines Starts, Reset bzw. Löschen während der Phase einer Antwort (Handshake), alle Pfade gleichzeitig mit Fingerabdruck fremder Daten; Usage unter der Sperre neu gelesen; Frage unter der Sperre gerendert |
 | `tests/local/attempt/lifecycle_start_test.php` | Legacy (eingebauter Algorithmus) | dasselbe ohne Test-CAT-Modell; Zähler einer anderen Phase bleiben |
 | `tests/local/attempt/lifecycle_generation_test.php` | beide | Reset nach Generation (27.11.), Löschen der Aktivität in ihrer Transaktion |
+| `tests/delete_instance_grade_item_test.php` | beide | Löschen bei veraltetem Kurs-Cache: Bewertungsobjekt und Noten weg, keine Debug-Meldung (03.12.) |
 
 **Handshake statt Pause (02.12.):** Die Prozess-Tests warten nicht mehr auf Zeit:
 - auf eine Zeilensperre über `pg_locks` bzw. `INNODB_LOCK_WAITS` – dort nur mit dem Recht `PROCESS`, sonst
@@ -229,7 +233,64 @@ Speicher des Question-Engines. Das ist kein N+1 im Host; ein Peak allein ist kei
 - STACK ist in dieser Umgebung nicht installiert, also nicht geprüft.
 - Manuell bewertete Typen (essay) brauchen keinen Abschluss durch die Auswahl; nicht Teil des Tests.
 
-**Nicht gemacht:**
-- isolierter Vorher/Nachher-Benchmark mit Perzentilen (DoD03, Messkampagne);
-- Worker-E2E über HTTP (DoD02); die Prozess-Tests mit echtem Adapter decken POST und Reset gleichzeitig ab
-  (`lifecycle_race_test`).
+**Speicherprofil bis 10.000 Slots (03.12.2026, #29 DoD01/AK05):** Langlauf
+`slot_scaling_test::test_the_memory_of_a_request_up_to_10000_slots`, nur mit `MOD_ADAPTIVEQUIZ_SLOTPROFILE=1` (kein
+teurer Lauf in jeder Push-CI). Das Profil schreibt er nach `MOD_ADAPTIVEQUIZ_PROFILE_DIR`.
+
+v-3.0, Test-CAT-Modell, 5.1/PostgreSQL. Je Phase: Lesen/Schreiben · Netto-Speicher der Phase.
+
+| Phase | 1 | 100 | 625 | 2.500 | 10.000 Slots |
+|---|---|---|---|---|---|
+| Antwort `quba_load` | 3/0 · 4 KB | 3/0 · 422 KB | 3/0 · 2.642 KB | 3/0 · 6.151 KB | 3/0 · 24.608 KB |
+| Antwort `quba_process` | 0/0 · 2 KB | 0/0 · 6 KB | 0/0 · 22 KB | 0/0 · 81 KB | 0/0 · 315 KB |
+| Antwort `quba_save` | 4/4 · –31 KB | 4/4 · 2 KB | 4/4 · 2 KB | 4/4 · 2 KB | 4/4 · 2 KB |
+| nächste Frage `quba_load` | 3/0 · 6 KB | 3/0 · 424 KB | 3/0 · 2.900 KB | 3/0 · –76 KB | 3/0 · –311 KB |
+| nächste Frage `quba_save` | 4/2 · 3 KB | 4/2 · 3 KB | 4/2 · 3 KB | 4/2 · 3 KB | 4/2 · 3 KB |
+| nächste Frage `select_item`, `quba_start` | 0/0 · 3 bzw. 1 KB | dto. | dto. | dto. | dto. |
+| Prozess Peak / RSS | 76 / 114 MB | 76 / 115 MB | 82 / 122 MB | 94 / 139 MB | 152 / 218 MB |
+
+Lesart:
+
+- Die SQL jeder Phase ist bei 1 bis 10.000 Slots gleich.
+- Mit der Länge wächst nur das Laden der Usage: die Zeilen der Question-Engine, rund 2,5 KB je Slot. Das sind
+  notwendige Kosten des Kerns.
+- Die eigenen Phasen des Hosts bleiben konstant bei 1–3 KB. Eine Materialisierung des Hosts, die mit der Länge wächst,
+  gibt es nicht (AK05).
+- Negative Werte beim zweiten Laden: Dort gibt PHP den Speicher der vorigen Usage frei.
+- Peak und RSS des Prozesses enthalten das Wachsen der Fixture im selben Prozess.
+
+Legacy, eingebauter Algorithmus, 4.5/PostgreSQL, Pool 10.050 Fragen:
+
+| Phase | 1 | 100 | 625 | 2.500 | 10.000 Slots |
+|---|---|---|---|---|---|
+| Antwort `quba_load` | 3/0 · 4 KB | 3/0 · 414 KB | 3/0 · 2.593 KB | 3/0 · 10.361 KB | 3/0 · 9.922 KB |
+| Antwort `quba_save` | 4/4 · –2 KB | 4/4 · 2 KB | 4/4 · 2 KB | 4/4 · 2 KB | 4/4 · 2 KB |
+| nächste Frage `select_item` | 17/2 · 19 KB | 17/2 · 18 KB | 17/2 · 18 KB | 17/2 · 18 KB | 17/2 · 18 KB |
+| nächste Frage `quba_save`, `quba_add`, `quba_start` | 4/2 · 3 KB; 0/0 · 1 KB | dto. | dto. | dto. | dto. |
+| Prozess Peak / RSS | 142 / 180 MB | 142 / 181 MB | 144 / 183 MB | 150 / 196 MB | 216 / 282 MB |
+
+**SQL-Spur** (`MOD_ADAPTIVEQUIZ_SQLLOG=1`, Moodles Query-Log nur für die zwei gemessenen Requests): je Fingerprint
+Typ, Anzahl, DB-Zeit und Callsite.
+
+| Request | v-3.0, 1 → 10.000 Slots | Legacy, 1 → 10.000 Slots |
+|---|---|---|
+| Antwort | 19 Anweisungen, DB 2,2 → 124 ms | 23 Anweisungen, DB 4,7 → 133 ms |
+| nächste Frage | 15 Anweisungen, DB 1,8 → 115 ms | 27 Anweisungen, DB 24,5 → 163 ms |
+
+- Der Zuwachs liegt fast ganz in einer Anweisung: `FETCH` des Cursors der Usage in `question/engine/datalib.php`, also
+  im Kern.
+- Host-eigene Anweisungen bleiben unter 1 ms.
+- Zeilen und Bytes je Anweisung erfasst das Query-Log nicht.
+
+Aufbau der Langlauf-Fixture (nicht gemessen):
+
+- Fragen-Definitionen werden in einem Zug geladen.
+- Events werden beim Anlegen umgeleitet.
+- Statistiken werden auf PostgreSQL nachgeführt (`ANALYZE`).
+
+**HTTP-Last (DoD03), Stand 04.12.2026:**
+
+- 5.1/PostgreSQL: 02.12., vorher/nachher gegen 20.11. (`host:quba_save` p95 569 → 43 ms).
+- Legacy/MariaDB: 04.12., Pläne `pool` und `full`, je 3 Wiederholungen. Nachweis-ZIP `k6-45-mariadb/`.
+- Einen HTTP-Lauf auf Legacy vor dem Schreibfix gibt es nicht.
+- Die Prozess-Tests mit echtem Adapter decken POST und Reset gleichzeitig ab (`lifecycle_race_test`).
